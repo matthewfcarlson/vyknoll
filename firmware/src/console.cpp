@@ -11,6 +11,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -211,6 +212,35 @@ static void run(int argc, char **argv)
         }
     } else if (strcmp(c, "album") == 0 && argc >= 2) {
         app_play_album(argv[1]); // as if its tag were placed
+    } else if (strcmp(c, "udptest") == 0 && argc >= 3) {
+        // udptest <ip> <port> [seconds] [packets/s, 0 = flat out]: Wi-Fi
+        // send capacity with AirPlay-sized packets.
+        int secs = argc > 3 ? atoi(argv[3]) : 5;
+        int rate = argc > 4 ? atoi(argv[4]) : 0;
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in to = {};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, argv[1], &to.sin_addr);
+        static uint8_t pkt[1424];
+        uint32_t sent = 0, fail = 0;
+        int64_t start = esp_timer_get_time(), end = start + (int64_t)secs * 1000000;
+        for (int64_t now = start; now < end; now = esp_timer_get_time()) {
+            if (rate > 0 && (int64_t)sent * 1000000 / rate > now - start) {
+                vTaskDelay(1);
+                continue;
+            }
+            memcpy(pkt, &sent, 4);
+            if (sendto(fd, pkt, sizeof(pkt), 0, (sockaddr *)&to, sizeof(to)) < 0) {
+                fail++;
+                vTaskDelay(1);
+            } else {
+                sent++;
+            }
+        }
+        close(fd);
+        printf("sent %lu packets (%lu KB/s), %lu ENOMEM-type failures\n", (unsigned long)sent,
+               (unsigned long)(sent * sizeof(pkt) / 1024 / secs), (unsigned long)fail);
     } else if (strcmp(c, "wifi") == 0) {
         wifi_ap_record_t ap = {};
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {

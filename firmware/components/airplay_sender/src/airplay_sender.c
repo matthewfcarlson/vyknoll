@@ -25,14 +25,17 @@ static const char *TAG = "ap_sender";
 #define USER_AGENT_RTSP "AirPlay/550.10"
 #define TRANSIENT_PIN "3939"
 
-#define LATENCY_FRAMES (22050 + AP_SENDER_SAMPLE_RATE)
+/* How far ahead of playback audio is sent: 2.5 s. The slack absorbs Wi-Fi
+ * congestion (on the board the transmit queue backs up for a second or
+ * two now and then on a busy 2.4 GHz channel) at the cost of a later start. */
+#define LATENCY_FRAMES (22050 + 2 * AP_SENDER_SAMPLE_RATE)
 #define PCM_BYTES (AP_SENDER_FRAMES_PER_PACKET * 4)
 #define RTP_HEADER 12
 #define PACKET_BYTES (RTP_HEADER + PCM_BYTES + 16 + 8)
 
 /* Packets kept for retransmission (about 2 s of audio). */
 #ifndef AP_SENDER_BACKLOG
-#define AP_SENDER_BACKLOG 256
+#define AP_SENDER_BACKLOG 320 /* packets kept for resends: 2.5 s */
 #endif
 
 #define RESP_CAP 8192
@@ -86,6 +89,11 @@ struct ap_sender {
      * loop. Too many unanswered means the receiver is gone. */
     bool send_only;           /* request_() returns once the request is sent */
     int feedback_unanswered;
+
+    /* Stream statistics, logged every STATS_US while streaming. */
+    uint32_t st_sent, st_send_fail, st_send_retry, st_rtx_req, st_rtx_pkts, st_rtx_miss;
+    int st_last_errno;
+    int64_t next_stats_us;
     int64_t next_sync_us;
     int64_t next_feedback_us;
 
@@ -153,13 +161,28 @@ static int udp_bind(uint16_t *port_out)
     return fd;
 }
 
-static void udp_send_to(int fd, const char *ip, uint16_t port, const void *data, size_t len)
+/* Returns 0, or the errno of the last failed attempt. A full Wi-Fi
+ * transmit queue (ENOMEM, EAGAIN, ENOBUFS) is retried for up to about
+ * 40 ms: audio goes out 1.5 s ahead of playback, so waiting for room in
+ * the queue costs nothing, while a dropped packet costs a resend request
+ * (more air time) or a click. On the board a burst of retries showed up as
+ * two thirds of packets failing when the retry limit was 4 ms. */
+static int udp_send_to(int fd, const char *ip, uint16_t port, const void *data, size_t len)
 {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, ip, &addr.sin_addr);
-    sendto(fd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+    for (int attempt = 0;; attempt++) {
+        if (sendto(fd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0) {
+            return attempt ? -attempt : 0; /* negative: sent after retries */
+        }
+        int err = errno;
+        if ((err != ENOMEM && err != EAGAIN && err != ENOBUFS) || attempt >= 40) {
+            return err;
+        }
+        usleep(1000);
+    }
 }
 
 /* ---------------------------------------------------------------- RTSP */
@@ -295,6 +318,19 @@ static int rtsp(ap_sender_t *s, const char *method, const char *uri, const char 
     }
     return request(s, method, uri, "RTSP/1.0", USER_AGENT_RTSP, headers, content_type, body, len,
                    resp);
+}
+
+/* A request whose answer we don't wait for: the group loop reads it (and
+ * counts it as a sign of life). Used while streaming, where waiting would
+ * stop audio for every member: OfficePod has taken 1.4 s to answer a
+ * SET_PARAMETER, and the stream skipped ahead each time. */
+static int rtsp_async(ap_sender_t *s, const char *headers, const char *content_type,
+                      const uint8_t *body, size_t len)
+{
+    s->send_only = true;
+    int rc = rtsp(s, "SET_PARAMETER", NULL, headers, content_type, body, len, NULL);
+    s->send_only = false;
+    return rc;
 }
 
 /* ---------------------------------------------------------------- pairing */
@@ -559,12 +595,15 @@ static void handle_control(ap_sender_t *s)
     uint16_t lost = get_be16(req + 4);
     uint16_t count = get_be16(req + 6);
     AP_LOGD(TAG, "retransmit request: %u (+%u)", lost, count);
+    s->st_rtx_req++;
     for (uint16_t i = 0; i < count && i < 64; i++) {
         uint16_t seq = (uint16_t)(lost + i);
         backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
         if (!e->valid || e->seq != seq) {
+            s->st_rtx_miss++;
             continue;
         }
+        s->st_rtx_pkts++;
         uint8_t pkt[4 + PACKET_BYTES];
         pkt[0] = 0x80;
         pkt[1] = 0xD6;
@@ -652,6 +691,20 @@ static void send_sync(ap_sender_t *s)
  * Returns -1 if the session failed. */
 static int periodic(ap_sender_t *s, int64_t now)
 {
+    if (s->st_sent && now >= s->next_stats_us) {
+        if (s->next_stats_us) {
+            AP_LOGI(TAG,
+                    "%s: %u packets, %u send failures (errno %d), %u sent after retry, "
+                    "%u resend requests for %u packets (%u too old)",
+                    s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_send_fail,
+                    s->st_last_errno, (unsigned)s->st_send_retry, (unsigned)s->st_rtx_req,
+                    (unsigned)(s->st_rtx_pkts + s->st_rtx_miss), (unsigned)s->st_rtx_miss);
+            s->st_sent = s->st_send_fail = s->st_send_retry = 0;
+            s->st_rtx_req = s->st_rtx_pkts = s->st_rtx_miss = 0;
+            s->st_last_errno = 0;
+        }
+        s->next_stats_us = now + 10000000;
+    }
     if (s->remote_control_port && now >= s->next_sync_us) {
         send_sync(s);
         s->next_sync_us = now + 1000000;
@@ -803,7 +856,14 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
     memcpy(pkt + RTP_HEADER + PCM_BYTES + 16, nonce + 4, 8);
     s->audio_counter++;
 
-    udp_send_to(s->data_fd, s->remote_ip, s->remote_data_port, pkt, sizeof(pkt));
+    int rc = udp_send_to(s->data_fd, s->remote_ip, s->remote_data_port, pkt, sizeof(pkt));
+    s->st_sent++;
+    if (rc > 0) {
+        s->st_send_fail++;
+        s->st_last_errno = rc;
+    } else if (rc < 0) {
+        s->st_send_retry++;
+    }
 
     backlog_entry_t *e = &s->backlog[s->rtpseq % AP_SENDER_BACKLOG];
     e->seq = s->rtpseq;
@@ -1045,8 +1105,7 @@ int ap_sender_set_volume(ap_sender_t *s, float db)
     }
     char body[32];
     int n = snprintf(body, sizeof(body), "volume: %.2f", (double)db);
-    return rtsp(s, "SET_PARAMETER", NULL, NULL, "text/parameters", (const uint8_t *)body,
-                (size_t)n, NULL);
+    return rtsp_async(s, NULL, "text/parameters", (const uint8_t *)body, (size_t)n);
 }
 
 /* DMAP item: 4-char code, 32-bit big-endian length, data. */
@@ -1081,7 +1140,7 @@ int ap_sender_set_metadata(ap_sender_t *s, const char *title, const char *artist
     char headers[64];
     snprintf(headers, sizeof(headers), "RTP-Info: seq=%u;rtptime=%u\r\n", (unsigned)s->rtpseq,
              (unsigned)rtptime(s));
-    return rtsp(s, "SET_PARAMETER", NULL, headers, "application/x-dmap-tagged", body, n, NULL);
+    return rtsp_async(s, headers, "application/x-dmap-tagged", body, n);
 }
 
 int ap_sender_set_progress(ap_sender_t *s, uint64_t elapsed_frames, uint64_t total_frames)
@@ -1095,8 +1154,7 @@ int ap_sender_set_progress(ap_sender_t *s, uint64_t elapsed_frames, uint64_t tot
     char body[64];
     int n = snprintf(body, sizeof(body), "progress: %u/%u/%u", (unsigned)start, (unsigned)now,
                      (unsigned)end);
-    return rtsp(s, "SET_PARAMETER", NULL, NULL, "text/parameters", (const uint8_t *)body,
-                (size_t)n, NULL);
+    return rtsp_async(s, NULL, "text/parameters", (const uint8_t *)body, (size_t)n);
 }
 
 int ap_sender_set_volume_pct(ap_sender_t *s, float pct)
