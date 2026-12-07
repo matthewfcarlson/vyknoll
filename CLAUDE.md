@@ -21,9 +21,10 @@ Code layout:
   - Sender pacing: if the caller stalls for less than the receiver's 1.5 s buffer, `ap_sender_write` catches up by sending fast; beyond that it moves the RTP clock ahead (a gap rather than lost audio).
   - `http_stream`: a download task fills a 256 KB PSRAM buffer ahead of the decoder (about 1 MB/s with the larger TCP window in `sdkconfig.defaults`; the 5.7 KB default gave 400 KB/s). Albums are a directory listing (nginx autoindex, `python3 -m http.server`) or an .m3u playlist.
   - `storage`: SD card over SPI at `/sdcard` (shares SCK/MOSI with the LCD init bus).
+  - `plex`: the music source. Albums are `plex:<ratingKey>` references (what a tag stores); tracks are the server's file URLs, fetched with the token as an `X-Plex-Token` header (never in URLs or logs). Server URL and token are menuconfig settings in the gitignored sdkconfig. Plex drops long downloads now and then; `http_stream` resumes them with a Range request.
   - `nfc` (PN532 over I2C, address 0x24), `settings` (NVS: room, volume, tag table), `app` (tag placed: look up album, play in the saved room).
   - `display` (ST7701 3-wire init, RGB panel, LVGL 9 direct mode, GT911 touch; LVGL allocates from PSRAM) and `ui` (now playing, room picker).
-  - `console`: line console on the native USB port. `help` lists commands: scan, play, stop, pause, next, prev, vol, room, tags, learn, tap, bench, heap.
+  - `console`: line console on the native USB port. `help` lists commands: scan, play, stop, pause, next, prev, vol, room, albums, album, tags, learn, tap, bench, heap.
 - `board.h` has the pin map from Makerfabs' kit (`ESP32-S3-Parallel-TFT-with-Touch-4inch/kit`).
 - Config: `firmware/sdkconfig.defaults` (PSRAM, mbedTLS ChaChaPoly/HKDF, sockets, LVGL, RGB panel) and `firmware/partitions.csv` (dual-slot OTA, rollback enabled). After changing `sdkconfig.defaults`, delete `sdkconfig.matouch-s3-4in` so it is regenerated. That also erases the Wi-Fi credentials set in menuconfig, so re-enter them afterwards.
 - Adding a source file to a component: PlatformIO keeps its CMake configuration, so `touch CMakeLists.txt` (or the component's) before `pio run`, or the link fails with undefined references.
