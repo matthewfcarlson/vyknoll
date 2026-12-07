@@ -28,6 +28,8 @@ bool storage_mount()
 
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI2_HOST;
+    // 20 MHz is the most SD cards negotiate in SPI mode (40 MHz was tried:
+    // the card stayed at 20).
     host.max_freq_khz = 20000;
 
     spi_bus_config_t bus = {};
@@ -58,8 +60,9 @@ bool storage_mount()
         s_card = nullptr;
         return false;
     }
-    ESP_LOGI(TAG, "SD card mounted: %s, %llu MB", s_card->cid.name,
-             (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size / (1024 * 1024));
+    ESP_LOGI(TAG, "SD card mounted: %s, %llu MB, %d kHz", s_card->cid.name,
+             (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size / (1024 * 1024),
+             s_card->real_freq_khz);
     return true;
 }
 

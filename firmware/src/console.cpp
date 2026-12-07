@@ -20,6 +20,7 @@
 #include "player.h"
 #include "settings.h"
 #include "receivers.h"
+#include "sd_test.h"
 #include "storage.h"
 
 // Line-based development console on the native USB port (USB Serial/JTAG),
@@ -180,6 +181,8 @@ static void run(int argc, char **argv)
             printf("decoded %.2f s of audio in %.2f s (%.1fx realtime)\n", total / 44100.0,
                    us / 1e6, (total / 44100.0) / (us / 1e6));
         }
+    } else if (strcmp(c, "sdtest") == 0) {
+        sd_test(argc >= 2 ? atoi(argv[1]) : 8, con_printf);
     } else if (strcmp(c, "heap") == 0) {
         printf("internal free %u (min %u), psram free %u\n",
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
