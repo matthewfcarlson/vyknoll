@@ -8,6 +8,9 @@
 // panel's init bus shares pins with the SD card's SPI bus.
 bool display_start();
 
+// Backlight brightness, 0..100 (0 = off).
+void display_set_brightness(int pct);
+
 // Wrap every LVGL call made outside LVGL callbacks with these.
 void display_lock();
 void display_unlock();

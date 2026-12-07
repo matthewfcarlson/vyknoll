@@ -26,11 +26,10 @@
 // B0..B4, G0..G5, R0..R4 (esp_lcd data order is B, G, R from bit 0)
 #define BOARD_LCD_DATA_PINS {6, 7, 15, 16, 8, 0, 9, 14, 47, 48, 3, 39, 40, 41, 42, 2}
 
-// Backlight enable (high = on) through a transistor to the AP3019 LED
-// driver. It doubles as UART0 RX from the CP2104: powered over the TTL USB
-// port, the CP2104 holds it high, which is why Makerfabs' examples never set
-// it; powered over the native USB port the line sits low and the screen
-// stays dark unless the firmware drives it.
+// Backlight, active LOW: GPIO44 drives an NPN that pulls the AP3019 LED
+// driver's enable down, so high = dark (Makerfabs' "brightness" example
+// writes PWM duty 0 for full brightness). It doubles as UART0 RX, whose
+// default pull-up kept the screen dark.
 #define BOARD_LCD_BACKLIGHT 44
 
 // On-board I2S amplifier (not used: audio goes to AirPlay).

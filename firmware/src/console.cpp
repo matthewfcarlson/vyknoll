@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app.h"
+#include "display.h"
 #include "audio_file.h"
 #include "esp_timer.h"
 #include "http_stream.h"
@@ -181,6 +182,8 @@ static void run(int argc, char **argv)
             printf("decoded %.2f s of audio in %.2f s (%.1fx realtime)\n", total / 44100.0,
                    us / 1e6, (total / 44100.0) / (us / 1e6));
         }
+    } else if (strcmp(c, "bright") == 0 && argc >= 2) {
+        display_set_brightness(atoi(argv[1]));
     } else if (strcmp(c, "format") == 0) {
         if (argc < 2 || strcmp(argv[1], "yes") != 0) {
             printf("erases the whole SD card; run 'format yes' to confirm\n");

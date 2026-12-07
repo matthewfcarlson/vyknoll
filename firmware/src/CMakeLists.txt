@@ -4,4 +4,4 @@ idf_component_register(
          "lv_mem_psram.c"
     PRIV_REQUIRES airplay_sender audio_decode esp_wifi esp_netif esp_event esp_timer
                   nvs_flash fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_i2c
-                  esp_driver_gpio esp_driver_usb_serial_jtag esp_lcd esp_http_client lvgl__lvgl)
+                  esp_driver_gpio esp_driver_usb_serial_jtag esp_lcd esp_driver_ledc esp_http_client lvgl__lvgl)

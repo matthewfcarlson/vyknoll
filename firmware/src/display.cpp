@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
@@ -278,7 +279,38 @@ void lvgl_task(void *)
     }
 }
 
+// ---------------------------------------------------------------- backlight
+
+constexpr ledc_mode_t BL_MODE = LEDC_LOW_SPEED_MODE;
+constexpr ledc_channel_t BL_CHANNEL = LEDC_CHANNEL_0;
+
+void backlight_init()
+{
+    ledc_timer_config_t timer = {};
+    timer.speed_mode = BL_MODE;
+    timer.duty_resolution = LEDC_TIMER_8_BIT;
+    timer.timer_num = LEDC_TIMER_0;
+    timer.freq_hz = 20000; // above hearing, like Makerfabs' 50 kHz
+    timer.clk_cfg = LEDC_AUTO_CLK;
+    ledc_timer_config(&timer);
+    ledc_channel_config_t ch = {};
+    ch.gpio_num = BOARD_LCD_BACKLIGHT;
+    ch.speed_mode = BL_MODE;
+    ch.channel = BL_CHANNEL;
+    ch.timer_sel = LEDC_TIMER_0;
+    ch.duty = 0;
+    ch.flags.output_invert = 1; // active low: duty is the "on" fraction
+    ledc_channel_config(&ch);
+}
+
 } // namespace
+
+void display_set_brightness(int pct)
+{
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    ledc_set_duty(BL_MODE, BL_CHANNEL, (uint32_t)pct * 255 / 100);
+    ledc_update_duty(BL_MODE, BL_CHANNEL);
+}
 
 void display_lock()
 {
@@ -300,9 +332,8 @@ bool display_start()
         return false;
     }
     // Backlight on only once the panel is streaming, to avoid a flash of noise.
-    gpio_reset_pin(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT));
-    gpio_set_direction(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT), GPIO_MODE_OUTPUT);
-    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT), 1);
+    backlight_init();
+    display_set_brightness(100);
     bool has_touch = touch_init();
 
     lv_init();
