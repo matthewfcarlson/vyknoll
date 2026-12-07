@@ -67,6 +67,8 @@ struct ScanResult {
     size_t count;
 };
 
+void open_rooms(lv_event_t *);
+
 void room_chosen(lv_event_t *e)
 {
     const char *name = static_cast<const char *>(lv_event_get_user_data(e));
@@ -97,7 +99,10 @@ void show_scan_results(ScanResult *r)
             b, [](lv_event_t *ev) { free(lv_event_get_user_data(ev)); }, LV_EVENT_DELETE, name);
     }
     if (lv_obj_get_child_count(s_room_list) == 0) {
-        lv_list_add_text(s_room_list, "No speakers found");
+        lv_obj_t *b = lv_list_add_button(s_room_list, LV_SYMBOL_REFRESH,
+                                         "No speakers found. Tap to search again.");
+        lv_obj_set_height(b, 64);
+        lv_obj_add_event_cb(b, open_rooms, LV_EVENT_CLICKED, nullptr);
     }
     delete r;
 }
@@ -105,7 +110,18 @@ void show_scan_results(ScanResult *r)
 void scan_task(void *)
 {
     auto *r = new ScanResult();
-    r->count = receivers_scan(r->list, 24, 2500);
+    // Right after boot Wi-Fi may not be up yet: try a few times.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        r->count = receivers_scan(r->list, 24, 2500);
+        bool any = false;
+        for (size_t i = 0; i < r->count; i++) {
+            any |= r->list[i].playable;
+        }
+        if (any) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
     show_scan_results(r);
     vTaskDelete(nullptr);
 }
@@ -113,7 +129,9 @@ void scan_task(void *)
 void open_rooms(lv_event_t *)
 {
     lv_obj_clean(s_room_list);
-    lv_list_add_text(s_room_list, "Looking for speakers...");
+    lv_obj_t *t = lv_list_add_text(s_room_list, "Looking for speakers...");
+    lv_obj_set_style_bg_opa(t, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(TEXT), 0);
     lv_screen_load(s_rooms);
     xTaskCreate(scan_task, "scan", 6 * 1024, nullptr, 3, nullptr);
 }
@@ -288,4 +306,10 @@ void ui_start()
     lv_screen_load(s_main);
     refresh(nullptr);
     lv_timer_create(refresh, 500, nullptr);
+}
+
+void ui_open_rooms()
+{
+    DisplayLock lock;
+    open_rooms(nullptr);
 }

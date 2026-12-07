@@ -20,6 +20,7 @@
 #include "nfc.h"
 #include "player.h"
 #include "settings.h"
+#include "ui.h"
 #include "receivers.h"
 #include "sd_test.h"
 #include "storage.h"
@@ -106,9 +107,10 @@ static void run(int argc, char **argv)
     const char *c = argv[0];
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
-               "rooms:    scan | room [name]\n"
+               "rooms:    scan | room [name] | rooms (open the picker on screen)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
-               "other:    ls [path] | heap\n");
+               "display:  lcd (frames/s) | lcdtest (colour bars) | lcdcmd <hex> | lcdinit | bright <0-100>\n"
+               "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -186,6 +188,8 @@ static void run(int argc, char **argv)
         uint32_t a = display_vsync_count();
         vTaskDelay(pdMS_TO_TICKS(1000));
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
+    } else if (strcmp(c, "rooms") == 0) {
+        ui_open_rooms();
     } else if (strcmp(c, "lcdcmd") == 0 && argc >= 2) {
         display_panel_command((uint8_t)strtol(argv[1], nullptr, 16));
         printf("sent\n");
