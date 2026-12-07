@@ -821,6 +821,27 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
         goto fail;
     }
 
+    if (rtsp(s, "RECORD", NULL, NULL, NULL, NULL, 0, NULL) != 0) {
+        goto fail;
+    }
+    s->connected = true;
+    if (ap_sender_flush(s) != 0) {
+        goto fail;
+    }
+    s->next_feedback_us = ap_now_us() + 2000000;
+    AP_LOGI(TAG, "streaming session with %s established", ip);
+    return 0;
+
+fail:
+    ap_sender_disconnect(s);
+    return -1;
+}
+
+int ap_sender_flush(ap_sender_t *s)
+{
+    if (!s->connected) {
+        return -1;
+    }
     /* Fresh RTP clock (pyatv StreamContext.reset). */
     uint16_t seq;
     ap_random(&seq, sizeof(seq));
@@ -832,28 +853,18 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
     s->frames_sent = 0;
     s->stream_start_us = 0;
     s->pending_frames = 0;
+    s->next_sync_us = 0;
     for (int i = 0; i < AP_SENDER_BACKLOG; i++) {
         s->backlog[i].valid = false;
-    }
-
-    if (rtsp(s, "RECORD", NULL, NULL, NULL, NULL, 0, NULL) != 0) {
-        goto fail;
     }
     char hdr[128];
     snprintf(hdr, sizeof(hdr), "Range: npt=0-\r\nSession: 0\r\nRTP-Info: seq=%u;rtptime=%u\r\n",
              s->rtpseq, (unsigned)rtptime(s));
     if (rtsp(s, "FLUSH", NULL, hdr, NULL, NULL, 0, NULL) != 0) {
-        goto fail;
+        s->connected = false;
+        return -1;
     }
-    s->next_sync_us = 0;
-    s->next_feedback_us = ap_now_us() + 2000000;
-    s->connected = true;
-    AP_LOGI(TAG, "streaming session with %s established", ip);
     return 0;
-
-fail:
-    ap_sender_disconnect(s);
-    return -1;
 }
 
 int ap_sender_set_volume(ap_sender_t *s, float db)

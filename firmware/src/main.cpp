@@ -1,12 +1,11 @@
-// Vyknoll spike: join Wi-Fi, list AirPlay receivers found over mDNS, and
-// optionally play a short test tone to one (CONFIG_VYKNOLL_TEST_RECEIVER).
-// Set Wi-Fi and receiver with `pio run -t menuconfig` -> Vyknoll.
+// Vyknoll: NFC-triggered AirPlay player.
+// Current state: joins Wi-Fi, mounts the SD card, starts the player and a
+// development console on the native USB port (see console.cpp).
+// Wi-Fi credentials are set with `pio run -t menuconfig` -> Vyknoll.
 
-#include <cmath>
 #include <cstring>
 
-#include "airplay_sender.h"
-#include "receivers.h"
+#include "console.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -16,6 +15,9 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "player.h"
+#include "receivers.h"
+#include "storage.h"
 
 static const char *TAG = "vyknoll";
 
@@ -55,62 +57,9 @@ static void wifi_start()
             sizeof(cfg.sta.password));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
-    // Power save adds latency spikes that hurt realtime audio.
     ESP_ERROR_CHECK(esp_wifi_start());
+    // Power save adds latency spikes that hurt realtime audio.
     esp_wifi_set_ps(WIFI_PS_NONE);
-}
-
-static void tone_task(void *)
-{
-    xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
-
-    receivers_init();
-    static Receiver found[24];
-    size_t count = receivers_scan(found, 24, 3000);
-    ESP_LOGI(TAG, "found %u AirPlay receivers", (unsigned)count);
-    for (size_t i = 0; i < count; i++) {
-        ESP_LOGI(TAG, "  %-24s %-15s :%u %-20s %s", found[i].name, found[i].ip, found[i].port,
-                 found[i].model, found[i].playable ? "" : "(pairing required)");
-    }
-
-    const char *wanted = CONFIG_VYKNOLL_TEST_RECEIVER;
-    if (wanted[0] == '\0') {
-        ESP_LOGI(TAG, "no test receiver configured; staying silent");
-        vTaskDelete(nullptr);
-        return;
-    }
-    const Receiver *rx = receivers_find(found, count, wanted);
-    const char *ip = rx ? rx->ip : wanted;
-    uint16_t port = rx ? rx->port : 7000;
-
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
-    ap_sender_t *sender = ap_sender_create(&cfg);
-    if (!sender || ap_sender_connect(sender, ip, port) != 0) {
-        ESP_LOGE(TAG, "AirPlay connect to %s failed", ip);
-        ap_sender_destroy(sender);
-        vTaskDelete(nullptr);
-        return;
-    }
-    ap_sender_set_volume_pct(sender, 30);
-
-    static int16_t buf[AP_SENDER_FRAMES_PER_PACKET * 2];
-    double phase = 0;
-    const int packets = 3 * AP_SENDER_SAMPLE_RATE / AP_SENDER_FRAMES_PER_PACKET;
-    for (int p = 0; p < packets; p++) {
-        for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET; i++) {
-            auto v = static_cast<int16_t>(4000 * std::sin(phase));
-            phase += 2 * M_PI * 440 / AP_SENDER_SAMPLE_RATE;
-            buf[2 * i] = buf[2 * i + 1] = v;
-        }
-        if (ap_sender_write(sender, buf, AP_SENDER_FRAMES_PER_PACKET) != 0) {
-            ESP_LOGE(TAG, "stream failed");
-            break;
-        }
-    }
-    ap_sender_drain(sender);
-    ap_sender_destroy(sender);
-    ESP_LOGI(TAG, "tone done");
-    vTaskDelete(nullptr);
 }
 
 extern "C" void app_main(void)
@@ -125,6 +74,10 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    storage_mount();
     wifi_start();
-    xTaskCreatePinnedToCore(tone_task, "tone", 16384, nullptr, 5, nullptr, 1);
+    xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
+    receivers_init();
+    player_start();
+    console_start();
 }

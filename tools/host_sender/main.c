@@ -1,7 +1,10 @@
 /* Host test driver for the AirPlay sender core.
  *
- *   ap_send <ip> [seconds=3] [volume%=30] [file.raw]
- *     Streams a 440 Hz tone (or raw 44.1 kHz s16le stereo PCM) to the receiver.
+ *   ap_send <ip> [seconds=3] [volume%=30] [file]
+ *     Streams a 440 Hz tone, an MP3/FLAC/WAV file, or raw 44.1 kHz s16le
+ *     stereo PCM (any other extension) to the receiver.
+ *   ap_send --decode <file> <out.raw>
+ *     Decodes a file to raw 44.1 kHz s16le stereo without any network.
  *   ap_send --srp <a_hex> <salt_hex> <B_hex>
  *     Prints A, M1, K for comparing against srptools. */
 #include <math.h>
@@ -10,6 +13,7 @@
 #include <string.h>
 
 #include "airplay_sender.h"
+#include "audio_file.h"
 #include "srp_client.h"
 
 int ap_host_debug = 0;
@@ -51,6 +55,22 @@ int main(int argc, char **argv)
 {
     if (getenv("AP_DEBUG")) ap_host_debug = 1;
     if (argc >= 5 && strcmp(argv[1], "--srp") == 0) return srp_mode(argc, argv);
+    if (argc >= 4 && strcmp(argv[1], "--decode") == 0) {
+        audio_file_t *f = audio_file_open(argv[2]);
+        FILE *out = fopen(argv[3], "wb");
+        if (!f || !out) return 1;
+        int16_t pcm[1024 * 2];
+        size_t n, total = 0;
+        while ((n = audio_file_read(f, pcm, 1024)) > 0) {
+            fwrite(pcm, 4, n, out);
+            total += n;
+        }
+        fprintf(stderr, "%u Hz %u ch -> %zu frames at 44100\n", audio_file_source_rate(f),
+                audio_file_source_channels(f), total);
+        audio_file_close(f);
+        fclose(out);
+        return 0;
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <ip> [seconds] [volume%%] [file.raw]\n", argv[0]);
         return 2;
@@ -58,7 +78,21 @@ int main(int argc, char **argv)
     const char *ip = argv[1];
     double seconds = argc > 2 ? atof(argv[2]) : 3.0;
     float volume = argc > 3 ? (float)atof(argv[3]) : 30.0f;
-    FILE *raw = argc > 4 ? fopen(argv[4], "rb") : NULL;
+    FILE *raw = NULL;
+    audio_file_t *af = NULL;
+    if (argc > 4) {
+        if (audio_file_is_supported(argv[4])) {
+            af = audio_file_open(argv[4]);
+            if (!af) {
+                fprintf(stderr, "cannot decode %s\n", argv[4]);
+                return 1;
+            }
+            fprintf(stderr, "decoding %u Hz, %u channels\n", audio_file_source_rate(af),
+                    audio_file_source_channels(af));
+        } else {
+            raw = fopen(argv[4], "rb");
+        }
+    }
 
     ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
     ap_sender_t *s = ap_sender_create(&cfg);
@@ -72,7 +106,11 @@ int main(int argc, char **argv)
     long total = (long)(seconds * 44100);
     double phase = 0;
     for (long done = 0; done < total; done += 352) {
-        if (raw) {
+        if (af) {
+            size_t n = audio_file_read(af, buf, 352);
+            if (n == 0) break;
+            if (n < 352) memset(buf + n * 2, 0, (352 - n) * 4);
+        } else if (raw) {
             size_t n = fread(buf, 4, 352, raw);
             if (n == 0) break;
             if (n < 352) memset(buf + n * 2, 0, (352 - n) * 4);
@@ -89,6 +127,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (af) audio_file_close(af);
     ap_sender_drain(s);
     ap_sender_destroy(s);
     fprintf(stderr, "done\n");

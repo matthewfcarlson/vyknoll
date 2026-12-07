@@ -8,12 +8,4 @@ config VYKNOLL_WIFI_PASSWORD
     string "Wi-Fi password"
     default ""
 
-config VYKNOLL_TEST_RECEIVER
-    string "Receiver for the boot test tone (name or IP, empty = silent)"
-    default ""
-    help
-        If set, a 3 s test tone plays on this AirPlay receiver at every boot.
-        Leave empty normally: flashing and opening the serial monitor reset
-        the board.
-
 endmenu

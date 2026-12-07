@@ -1,0 +1,175 @@
+#include "console.h"
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "player.h"
+#include "receivers.h"
+#include "storage.h"
+
+// Line-based development console on the native USB port (USB Serial/JTAG),
+// so playback can be triggered on purpose instead of at boot.
+
+static const char *TAG = "console";
+
+// stdout goes to the UART console; replies go back over USB instead.
+static void con_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void con_printf(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(buf) - 1) {
+        n = sizeof(buf) - 1;
+    }
+    // Serial terminals want CRLF.
+    for (int i = 0; i < n; i++) {
+        if (buf[i] == '\n') {
+            usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(50));
+        } else {
+            usb_serial_jtag_write_bytes(&buf[i], 1, pdMS_TO_TICKS(50));
+        }
+    }
+}
+#define printf con_printf
+
+static int tokenize(char *line, char **argv, int max)
+{
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < max) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        if (*p == '"') {
+            argv[argc++] = ++p;
+            while (*p && *p != '"') {
+                p++;
+            }
+        } else {
+            argv[argc++] = p;
+            while (*p && *p != ' ' && *p != '\t') {
+                p++;
+            }
+        }
+        if (*p) {
+            *p++ = 0;
+        }
+    }
+    return argc;
+}
+
+static void cmd_ls(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) {
+        printf("cannot open %s\n", path);
+        return;
+    }
+    while (struct dirent *e = readdir(d)) {
+        char full[300];
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        struct stat st;
+        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+            printf("  %s/\n", e->d_name);
+        } else {
+            printf("  %-40s %ld\n", e->d_name, (long)(stat(full, &st) == 0 ? st.st_size : -1));
+        }
+    }
+    closedir(d);
+}
+
+static void run(int argc, char **argv)
+{
+    const char *c = argv[0];
+    if (strcmp(c, "help") == 0) {
+        printf("commands: scan | ls [path] | play <receiver> <path> | stop | pause | next | prev |"
+               " vol <0-100> | status | heap\n");
+    } else if (strcmp(c, "scan") == 0) {
+        static Receiver found[24];
+        size_t n = receivers_scan(found, 24, 3000);
+        for (size_t i = 0; i < n; i++) {
+            printf("  %-24s %-15s %-20s %s\n", found[i].name, found[i].ip, found[i].model,
+                   found[i].playable ? "" : "(pairing required)");
+        }
+    } else if (strcmp(c, "ls") == 0) {
+        cmd_ls(argc > 1 ? argv[1] : STORAGE_ROOT);
+    } else if (strcmp(c, "play") == 0 && argc >= 3) {
+        player_play(argv[1], argv[2]);
+    } else if (strcmp(c, "stop") == 0) {
+        player_stop();
+    } else if (strcmp(c, "pause") == 0) {
+        player_pause();
+    } else if (strcmp(c, "next") == 0) {
+        player_next();
+    } else if (strcmp(c, "prev") == 0) {
+        player_prev();
+    } else if (strcmp(c, "vol") == 0 && argc >= 2) {
+        player_set_volume(atoi(argv[1]));
+    } else if (strcmp(c, "status") == 0) {
+        PlayerStatus st = player_status();
+        printf("state=%s receiver=%s track=%d/%d \"%s\" pos=%lu.%lus vol=%d\n",
+               player_state_name(st.state), st.receiver, st.track_index + 1, st.track_count,
+               st.track, (unsigned long)(st.position_ms / 1000),
+               (unsigned long)(st.position_ms % 1000 / 100), st.volume);
+    } else if (strcmp(c, "heap") == 0) {
+        printf("internal free %u (min %u), psram free %u\n",
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    } else {
+        printf("unknown command '%s' (try help)\n", c);
+    }
+}
+
+static void console_task(void *)
+{
+    char line[256];
+    size_t len = 0;
+    for (;;) {
+        uint8_t ch;
+        if (usb_serial_jtag_read_bytes(&ch, 1, portMAX_DELAY) <= 0) {
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (len == 0) {
+                continue;
+            }
+            line[len] = 0;
+            len = 0;
+            printf("> %s\n", line);
+            char *argv[8];
+            int argc = tokenize(line, argv, 8);
+            if (argc > 0) {
+                run(argc, argv);
+            }
+        } else if (len + 1 < sizeof(line)) {
+            line[len++] = (char)ch;
+        }
+    }
+}
+
+void console_start()
+{
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "USB serial driver install failed");
+        return;
+    }
+    xTaskCreate(console_task, "console", 6 * 1024, nullptr, 3, nullptr);
+    ESP_LOGI(TAG, "console ready on USB (type help)");
+}

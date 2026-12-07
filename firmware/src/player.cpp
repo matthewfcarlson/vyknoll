@@ -1,0 +1,366 @@
+#include "player.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+#include "airplay_sender.h"
+#include "audio_file.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "receivers.h"
+
+static const char *TAG = "player";
+
+namespace {
+
+enum class Cmd { Play, Stop, Pause, Next, Prev, Volume };
+
+struct Command {
+    Cmd cmd;
+    int value;
+    char receiver[64];
+    char path[160];
+};
+
+// How long an idle session is kept open after playback ends, so the next
+// tag on the same receiver starts quickly.
+constexpr int64_t IDLE_DISCONNECT_US = 30LL * 1000 * 1000;
+
+QueueHandle_t s_queue;
+SemaphoreHandle_t s_lock;
+PlayerStatus s_status;
+
+ap_sender_t *s_sender;
+bool s_connected;
+char s_connected_receiver[64];
+std::vector<std::string> s_tracks;
+int s_index;
+audio_file_t *s_file;
+uint64_t s_frames_played;
+int64_t s_idle_since;
+int s_volume = 30;
+
+void set_state(PlayerState st)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_status.state = st;
+    xSemaphoreGive(s_lock);
+}
+
+void update_status()
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_status.receiver, sizeof(s_status.receiver), "%s", s_connected_receiver);
+    if (s_index >= 0 && s_index < (int)s_tracks.size()) {
+        const std::string &p = s_tracks[s_index];
+        size_t slash = p.find_last_of('/');
+        snprintf(s_status.track, sizeof(s_status.track), "%s",
+                 p.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+    } else {
+        s_status.track[0] = 0;
+    }
+    s_status.track_index = s_index;
+    s_status.track_count = (int)s_tracks.size();
+    s_status.volume = s_volume;
+    s_status.position_ms = (uint32_t)(s_frames_played * 1000 / AP_SENDER_SAMPLE_RATE);
+    xSemaphoreGive(s_lock);
+}
+
+std::vector<std::string> collect_tracks(const char *path)
+{
+    std::vector<std::string> out;
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        ESP_LOGE(TAG, "%s not found", path);
+        return out;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (audio_file_is_supported(path)) {
+            out.emplace_back(path);
+        }
+        return out;
+    }
+    DIR *d = opendir(path);
+    if (!d) {
+        return out;
+    }
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.') {
+            continue; // also skips macOS "._" resource files
+        }
+        std::string full = std::string(path) + "/" + e->d_name;
+        if (audio_file_is_supported(full.c_str())) {
+            out.push_back(full);
+        }
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void close_file()
+{
+    if (s_file) {
+        audio_file_close(s_file);
+        s_file = nullptr;
+    }
+}
+
+void disconnect()
+{
+    close_file();
+    if (s_connected) {
+        ap_sender_disconnect(s_sender);
+        s_connected = false;
+    }
+    s_connected_receiver[0] = 0;
+}
+
+bool connect_to(const char *receiver)
+{
+    if (s_connected && strcmp(s_connected_receiver, receiver) == 0) {
+        return ap_sender_flush(s_sender) == 0;
+    }
+    disconnect();
+
+    // Resolve a name over mDNS; otherwise treat it as an IP address.
+    static Receiver found[24];
+    const char *ip = receiver;
+    uint16_t port = 7000;
+    size_t n = receivers_scan(found, 24, 1500);
+    if (const Receiver *r = receivers_find(found, n, receiver)) {
+        ip = r->ip;
+        port = r->port;
+    }
+    ESP_LOGI(TAG, "connecting to %s (%s:%u)", receiver, ip, port);
+    if (ap_sender_connect(s_sender, ip, port) != 0) {
+        ESP_LOGE(TAG, "could not connect to %s", receiver);
+        return false;
+    }
+    s_connected = true;
+    snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%s", receiver);
+    ap_sender_set_volume_pct(s_sender, (float)s_volume);
+    return true;
+}
+
+bool open_track(int index)
+{
+    close_file();
+    s_frames_played = 0;
+    while (index >= 0 && index < (int)s_tracks.size()) {
+        s_file = audio_file_open(s_tracks[index].c_str());
+        if (s_file) {
+            s_index = index;
+            ESP_LOGI(TAG, "track %d/%d: %s (%u Hz, %u ch)", index + 1, (int)s_tracks.size(),
+                     s_tracks[index].c_str(), (unsigned)audio_file_source_rate(s_file),
+                     (unsigned)audio_file_source_channels(s_file));
+            update_status();
+            return true;
+        }
+        ESP_LOGW(TAG, "cannot decode %s, skipping", s_tracks[index].c_str());
+        index++;
+    }
+    return false;
+}
+
+void finish_playlist()
+{
+    close_file();
+    if (s_connected) {
+        ap_sender_drain(s_sender);
+    }
+    s_tracks.clear();
+    s_index = -1;
+    s_idle_since = esp_timer_get_time();
+    set_state(PlayerState::Idle);
+    update_status();
+}
+
+void handle(const Command &c)
+{
+    switch (c.cmd) {
+    case Cmd::Play: {
+        s_tracks = collect_tracks(c.path);
+        if (s_tracks.empty()) {
+            ESP_LOGE(TAG, "nothing playable in %s", c.path);
+            set_state(PlayerState::Error);
+            return;
+        }
+        set_state(PlayerState::Connecting);
+        if (!connect_to(c.receiver)) {
+            disconnect();
+            set_state(PlayerState::Error);
+            return;
+        }
+        if (open_track(0)) {
+            set_state(PlayerState::Playing);
+        } else {
+            finish_playlist();
+        }
+        break;
+    }
+    case Cmd::Stop:
+        if (s_connected) {
+            close_file();
+            ap_sender_flush(s_sender);
+        }
+        s_tracks.clear();
+        s_index = -1;
+        s_idle_since = esp_timer_get_time();
+        set_state(PlayerState::Idle);
+        break;
+    case Cmd::Pause:
+        if (s_status.state == PlayerState::Playing) {
+            ap_sender_flush(s_sender);
+            set_state(PlayerState::Paused);
+        } else if (s_status.state == PlayerState::Paused) {
+            // The flush on pause dropped about a second of buffered audio;
+            // resume from where the decoder is, which is close enough.
+            set_state(PlayerState::Playing);
+        }
+        break;
+    case Cmd::Next:
+    case Cmd::Prev:
+        if (s_file || s_status.state == PlayerState::Paused) {
+            int target = s_index + (c.cmd == Cmd::Next ? 1 : -1);
+            if (target < 0) {
+                target = 0;
+            }
+            ap_sender_flush(s_sender);
+            if (!open_track(target)) {
+                finish_playlist();
+            }
+        }
+        break;
+    case Cmd::Volume:
+        s_volume = std::clamp(c.value, 0, 100);
+        if (s_connected) {
+            ap_sender_set_volume_pct(s_sender, (float)s_volume);
+        }
+        break;
+    }
+    update_status();
+}
+
+void player_task(void *)
+{
+    static int16_t pcm[AP_SENDER_FRAMES_PER_PACKET * 2];
+    Command c;
+
+    for (;;) {
+        bool streaming = s_file && s_status.state == PlayerState::Playing;
+
+        // Block for commands only when there is no audio to push.
+        TickType_t wait = streaming ? 0 : pdMS_TO_TICKS(s_connected ? 50 : 1000);
+        while (xQueueReceive(s_queue, &c, wait) == pdTRUE) {
+            handle(c);
+            wait = 0;
+        }
+        streaming = s_file && s_status.state == PlayerState::Playing;
+
+        if (streaming) {
+            size_t n = audio_file_read(s_file, pcm, AP_SENDER_FRAMES_PER_PACKET);
+            if (n == 0) {
+                if (!open_track(s_index + 1)) {
+                    finish_playlist();
+                }
+                continue;
+            }
+            if (ap_sender_write(s_sender, pcm, n) != 0) {
+                ESP_LOGE(TAG, "stream to %s failed", s_connected_receiver);
+                s_connected = false;
+                disconnect();
+                s_tracks.clear();
+                set_state(PlayerState::Error);
+                update_status();
+                continue;
+            }
+            s_frames_played += n;
+            if ((s_frames_played % (AP_SENDER_SAMPLE_RATE / 2)) < n) {
+                update_status();
+            }
+        } else if (s_connected) {
+            // Keep the session alive (feedback, timing) while idle or paused,
+            // and close it after a while without music.
+            if (ap_sender_idle(s_sender, 20) != 0) {
+                disconnect();
+            } else if (s_status.state == PlayerState::Idle &&
+                       esp_timer_get_time() - s_idle_since > IDLE_DISCONNECT_US) {
+                ESP_LOGI(TAG, "idle, closing session with %s", s_connected_receiver);
+                disconnect();
+                update_status();
+            }
+        }
+    }
+}
+
+void send(const Command &c)
+{
+    if (s_queue) {
+        xQueueSend(s_queue, &c, pdMS_TO_TICKS(100));
+    }
+}
+
+} // namespace
+
+void player_start()
+{
+    if (s_queue) {
+        return;
+    }
+    s_queue = xQueueCreate(8, sizeof(Command));
+    s_lock = xSemaphoreCreateMutex();
+    s_status = {};
+    s_status.state = PlayerState::Idle;
+    s_status.volume = s_volume;
+    s_index = -1;
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
+    s_sender = ap_sender_create(&cfg);
+    // Decoding plus AirPlay crypto: give it its own core.
+    xTaskCreatePinnedToCore(player_task, "player", 24 * 1024, nullptr, 6, nullptr, 1);
+}
+
+void player_play(const char *receiver, const char *path)
+{
+    Command c = {};
+    c.cmd = Cmd::Play;
+    snprintf(c.receiver, sizeof(c.receiver), "%s", receiver);
+    snprintf(c.path, sizeof(c.path), "%s", path);
+    send(c);
+}
+
+void player_stop() { send({Cmd::Stop, 0, {}, {}}); }
+void player_pause() { send({Cmd::Pause, 0, {}, {}}); }
+void player_next() { send({Cmd::Next, 0, {}, {}}); }
+void player_prev() { send({Cmd::Prev, 0, {}, {}}); }
+void player_set_volume(int pct) { send({Cmd::Volume, pct, {}, {}}); }
+
+PlayerStatus player_status()
+{
+    PlayerStatus st;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    st = s_status;
+    xSemaphoreGive(s_lock);
+    return st;
+}
+
+const char *player_state_name(PlayerState s)
+{
+    switch (s) {
+    case PlayerState::Idle: return "idle";
+    case PlayerState::Connecting: return "connecting";
+    case PlayerState::Playing: return "playing";
+    case PlayerState::Paused: return "paused";
+    case PlayerState::Error: return "error";
+    }
+    return "?";
+}

@@ -3,7 +3,7 @@
 # with ESP-IDF so the crypto is the same library as on the device.
 #
 #   cmake -S tools/host_sender -B build/host_sender && cmake --build build/host_sender
-#   build/host_sender/ap_send <homepod-ip> [seconds] [volume%]
+#   build/host_sender/ap_send <homepod-ip> [seconds] [volume%] [file.mp3|.flac|.wav|.raw]
 cmake_minimum_required(VERSION 3.16)
 project(ap_host_sender C)
 
@@ -19,8 +19,12 @@ add_subdirectory(${MBEDTLS_DIR} mbedtls EXCLUDE_FROM_ALL)
 
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/airplay_sender)
 file(GLOB CORE_SRCS ${CORE}/src/*.c)
+set(DECODE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/audio_decode)
+set(DECODE_SRCS ${DECODE}/src/audio_file.c ${DECODE}/src/dr_impl.c)
+set_source_files_properties(${DECODE}/src/dr_impl.c PROPERTIES COMPILE_OPTIONS "-w")
 
-add_executable(ap_send main.c ${CORE_SRCS})
-target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src)
+add_executable(ap_send main.c ${CORE_SRCS} ${DECODE_SRCS})
+target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src
+                           ${DECODE}/include ${DECODE}/third_party)
 target_compile_options(ap_send PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ap_send PRIVATE mbedcrypto m)

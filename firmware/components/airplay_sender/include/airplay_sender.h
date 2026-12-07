@@ -52,6 +52,11 @@ int ap_sender_write(ap_sender_t *s, const int16_t *pcm, size_t frames);
  * (about the receiver latency), keeping the session alive. */
 int ap_sender_drain(ap_sender_t *s);
 
+/* Drops audio already sent but not yet played and restarts the stream clock
+ * (RTSP FLUSH). Use when skipping tracks or resuming after a pause; any
+ * partly filled packet is discarded. */
+int ap_sender_flush(ap_sender_t *s);
+
 /* Service sockets for up to ms milliseconds without sending audio. */
 int ap_sender_idle(ap_sender_t *s, int ms);
 
