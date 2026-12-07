@@ -11,6 +11,8 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "app.h"
+#include "art.h"
+#include "esp_heap_caps.h"
 #include "player.h"
 #include "plex.h"
 #include "receivers.h"
@@ -41,6 +43,12 @@ lv_obj_t *s_volume;
 lv_obj_t *s_progress;
 lv_obj_t *s_transport; // prev / play / next: shown only with a record on
 lv_obj_t *s_browse;    // "Browse albums": shown when idle
+lv_obj_t *s_album;     // album name (now playing only)
+lv_obj_t *s_art_box;   // rounded frame for the cover
+lv_obj_t *s_art;       // the cover image
+lv_image_dsc_t s_art_dsc;
+uint16_t *s_art_pixels;
+int s_layout = -1;     // 0 idle, 1 now playing
 
 lv_obj_t *s_rooms;      // room picker screen
 lv_obj_t *s_room_list;
@@ -413,42 +421,49 @@ void build_main()
     update_room_label();
     lv_obj_add_event_cb(room, open_rooms, LV_EVENT_CLICKED, nullptr);
 
-    // Track info
+    // Cover (left) and track info (right of it while playing; centred
+    // alone when idle, see apply_layout).
+    s_art_box = lv_obj_create(s_main);
+    lv_obj_set_size(s_art_box, ART_SIZE, ART_SIZE);
+    lv_obj_set_pos(s_art_box, 0, 72);
+    lv_obj_set_style_radius(s_art_box, 12, 0);
+    lv_obj_set_style_clip_corner(s_art_box, true, 0);
+    lv_obj_set_style_border_width(s_art_box, 0, 0);
+    lv_obj_set_style_pad_all(s_art_box, 0, 0);
+    lv_obj_set_style_bg_color(s_art_box, lv_color_hex(SURFACE), 0);
+    lv_obj_remove_flag(s_art_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *note = lv_label_create(s_art_box);
+    lv_label_set_text(note, LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_font(note, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(note, lv_color_hex(MUTED), 0);
+    lv_obj_center(note);
+    s_art = lv_image_create(s_art_box);
+    lv_obj_center(s_art);
+    lv_obj_add_flag(s_art, LV_OBJ_FLAG_HIDDEN);
+
     s_title = lv_label_create(s_main);
-    lv_obj_set_width(s_title, 432);
-    lv_label_set_long_mode(s_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_style_text_font(s_title, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_align(s_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, 96);
-
     s_artist = lv_label_create(s_main);
-    lv_obj_set_width(s_artist, 432);
-    lv_label_set_long_mode(s_artist, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_font(s_artist, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_align(s_artist, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_artist, lv_color_hex(ACCENT), 0);
-    lv_obj_align(s_artist, LV_ALIGN_TOP_MID, 0, 134);
-
+    s_album = lv_label_create(s_main);
+    lv_obj_set_style_text_color(s_album, lv_color_hex(MUTED), 0);
     s_subtitle = lv_label_create(s_main);
     lv_obj_set_style_text_color(s_subtitle, lv_color_hex(MUTED), 0);
-    lv_obj_set_style_text_font(s_subtitle, &lv_font_montserrat_20, 0);
-    lv_obj_align(s_subtitle, LV_ALIGN_TOP_MID, 0, 166);
 
     s_progress = lv_bar_create(s_main);
-    lv_obj_set_size(s_progress, 360, 6);
-    lv_obj_align(s_progress, LV_ALIGN_TOP_MID, 0, 202);
+    lv_obj_set_size(s_progress, 432, 6);
+    lv_obj_set_pos(s_progress, 0, 284);
     lv_obj_set_style_bg_color(s_progress, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_bg_color(s_progress, lv_color_hex(ACCENT), LV_PART_INDICATOR);
     lv_bar_set_range(s_progress, 0, 1000);
 
     s_hint = lv_label_create(s_main);
     lv_obj_set_style_text_color(s_hint, lv_color_hex(MUTED), 0);
-    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 220);
+    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 150);
 
     // Transport, in a transparent row so it hides as one.
     s_transport = lv_obj_create(s_main);
-    lv_obj_set_size(s_transport, 432, 110);
-    lv_obj_align(s_transport, LV_ALIGN_CENTER, 0, 60);
+    lv_obj_set_size(s_transport, 432, 100);
+    lv_obj_set_pos(s_transport, 0, 296);
     lv_obj_set_style_bg_opa(s_transport, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_transport, 0, 0);
     lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_SCROLLABLE);
@@ -499,14 +514,57 @@ void build_main()
         LV_EVENT_RELEASED, nullptr);
 }
 
+void label_style(lv_obj_t *l, const lv_font_t *font, int x, int y, int w, int lines,
+                 lv_text_align_t align)
+{
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_align(l, align, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(l, w, lv_font_get_line_height(font) * lines);
+    lv_obj_set_pos(l, x, y);
+}
+
+// Idle: "Place a record" centred. Playing: cover on the left, title,
+// artist, album and track number beside it.
+void apply_layout(bool playing)
+{
+    if (s_layout == (int)playing) {
+        return;
+    }
+    s_layout = playing;
+    if (playing) {
+        constexpr int X = ART_SIZE + 16, W = 432 - ART_SIZE - 16;
+        label_style(s_title, &lv_font_montserrat_28, X, 72, W, 3, LV_TEXT_ALIGN_LEFT);
+        label_style(s_artist, &lv_font_montserrat_20, X, 182, W, 1, LV_TEXT_ALIGN_LEFT);
+        label_style(s_album, &lv_font_montserrat_14, X, 210, W, 2, LV_TEXT_ALIGN_LEFT);
+        label_style(s_subtitle, &lv_font_montserrat_14, X, 250, W, 1, LV_TEXT_ALIGN_LEFT);
+        lv_obj_remove_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        label_style(s_title, &lv_font_montserrat_28, 0, 96, 432, 1, LV_TEXT_ALIGN_CENTER);
+        lv_obj_add_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_artist, "");
+        lv_label_set_text(s_album, "");
+        lv_label_set_text(s_subtitle, "");
+    }
+}
+
 void refresh(lv_timer_t *)
 {
     PlayerStatus st = player_status();
     bool active = st.state == PlayerState::Playing || st.state == PlayerState::Paused;
 
+    apply_layout(active);
+    art_request(active ? st.art : "");
     if (active) {
         lv_label_set_text(s_title, st.track);
         lv_label_set_text(s_artist, st.artist);
+        lv_label_set_text(s_album, st.album);
         char pos[24];
         snprintf(pos, sizeof(pos), "%lu:%02lu", (unsigned long)(st.position_ms / 60000),
                  (unsigned long)(st.position_ms / 1000 % 60));
@@ -516,13 +574,11 @@ void refresh(lv_timer_t *)
                      (unsigned long)(st.duration_ms / 60000),
                      (unsigned long)(st.duration_ms / 1000 % 60));
         }
-        lv_label_set_text_fmt(s_subtitle, "Track %d of %d  -  %s", st.track_index + 1,
+        lv_label_set_text_fmt(s_subtitle, "%d of %d  -  %s", st.track_index + 1,
                               st.track_count, pos);
         lv_label_set_text(s_hint, st.state == PlayerState::Paused ? "Paused" : "");
     } else {
         lv_label_set_text(s_title, "Place a record");
-        lv_label_set_text(s_artist, "");
-        lv_label_set_text(s_subtitle, "");
         lv_label_set_text(s_hint, st.state == PlayerState::Connecting ? "Connecting..."
                                   : st.state == PlayerState::Error    ? "Could not play"
                                                                       : "");
@@ -532,20 +588,14 @@ void refresh(lv_timer_t *)
         permille = (int)((uint64_t)st.position_ms * 1000 / st.duration_ms);
     }
     lv_bar_set_value(s_progress, permille > 1000 ? 1000 : permille, LV_ANIM_OFF);
-    if (!active || st.duration_ms == 0) {
+    if (active && st.duration_ms == 0) {
         lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
-    } else {
+    } else if (active) {
         lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
     }
     lv_label_set_text(s_play_label,
                       st.state == PlayerState::Playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-    if (active) {
-        lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
-    }
+
     if (st.volume != s_last_volume && !lv_obj_has_state(s_volume, LV_STATE_PRESSED)) {
         lv_slider_set_value(s_volume, st.volume, LV_ANIM_OFF);
         s_last_volume = st.volume;
@@ -563,6 +613,29 @@ void ui_start()
     lv_screen_load(s_main);
     refresh(nullptr);
     lv_timer_create(refresh, 500, nullptr);
+}
+
+void ui_set_art(uint16_t *pixels, int w, int h)
+{
+    DisplayLock lock;
+    uint16_t *old = s_art_pixels;
+    if (pixels) {
+        s_art_dsc = {};
+        s_art_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        s_art_dsc.header.w = w;
+        s_art_dsc.header.h = h;
+        s_art_dsc.header.stride = w * 2;
+        s_art_dsc.data_size = (uint32_t)w * h * 2;
+        s_art_dsc.data = reinterpret_cast<const uint8_t *>(pixels);
+        lv_image_cache_drop(&s_art_dsc);
+        lv_image_set_src(s_art, &s_art_dsc);
+        lv_obj_remove_flag(s_art, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_art, LV_OBJ_FLAG_HIDDEN); // its old source is not drawn again
+    }
+    s_art_pixels = pixels;
+    heap_caps_free(old);
 }
 
 void ui_open_albums()

@@ -260,7 +260,9 @@ void update_status()
             }
             snprintf(s_status.track, sizeof(s_status.track), "%s", name.c_str());
         }
+        s_status.art[0] = 0;
         if (lib) {
+            snprintf(s_status.art, sizeof(s_status.art), "%s", lib->thumb.c_str());
             snprintf(s_status.artist, sizeof(s_status.artist), "%s", lib->artist.c_str());
             snprintf(s_status.album, sizeof(s_status.album), "%s", lib->album.c_str());
         } else if (m) {
@@ -269,6 +271,7 @@ void update_status()
         }
     } else {
         s_status.track[0] = 0;
+        s_status.art[0] = 0;
     }
     s_status.track_index = s_index;
     s_status.track_count = (int)s_tracks.size();

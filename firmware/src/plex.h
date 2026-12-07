@@ -16,6 +16,7 @@ struct TrackInfo {
     std::string title;
     std::string artist;
     std::string album;
+    std::string thumb; // the album's art (/library/metadata/<key>/thumb/<v>), or ""
 };
 
 struct PlexAlbum {

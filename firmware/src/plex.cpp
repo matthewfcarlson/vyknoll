@@ -272,7 +272,7 @@ std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<T
         const char *artist = str(t, "originalTitle"); // track artist, if not the album's
         tracks.push_back({num(t, "parentIndex"), num(t, "index"), url,
                           {str(t, "title"), artist[0] ? artist : str(t, "grandparentTitle"),
-                           str(t, "parentTitle")}});
+                           str(t, "parentTitle"), str(t, "parentThumb")}});
     }
     cJSON_Delete(doc);
     std::stable_sort(tracks.begin(), tracks.end(), [](const Track &a, const Track &b) {

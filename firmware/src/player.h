@@ -14,6 +14,7 @@ struct PlayerStatus {
     char track[128];  // title tag, or the file name without extension
     char artist[96];
     char album[128];
+    char art[96];    // Plex thumb path of the album's art, or ""
     int track_index; // 0-based
     int track_count;
     int volume;      // 0..100
