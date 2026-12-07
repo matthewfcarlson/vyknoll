@@ -31,7 +31,7 @@ Code layout:
 
 Verified on hardware (2026-12-06): the host sender completes 120 s sessions at about 4% CPU with no retransmits. On the board, SRP takes about 450 ms and a session is up about 1 s after the request; a 3-track MP3/FLAC/WAV album streamed over HTTP played on OfficePod with track changes. The GT911 answers at 0x5D. The board has two USB-C ports: flashing, logs and the console use the native USB port (`/dev/cu.usbmodem*`). Use a data-capable cable: a charge-only cable shows no USB device at all. Not yet seen on hardware: the SD card (mount times out without a card) and the PN532 (not connected).
 
-`documents/references.md` lists external projects (notably an ESP32 AirPlay 2 receiver) to consult for protocol and code ideas.
+`documents/architecture.md` is the design for the layers above the player (library, SD cache, downloads); read it before changing how tracks are fetched or stored. `documents/references.md` lists external projects (notably an ESP32 AirPlay 2 receiver) to consult for protocol and code ideas.
 
 ## Commands
 

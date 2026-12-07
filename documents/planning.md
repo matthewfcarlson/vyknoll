@@ -26,7 +26,7 @@ Anyone in the household who wants to play music without fumbling with a phone. K
 
 ### Key Architectural Decisions
 
-TBD
+See [architecture.md](architecture.md): layers (app, library, cache, player, AirPlay sender), the SD card cache of encoded files, download scheduling and failure behaviour.
 
 ---
 
