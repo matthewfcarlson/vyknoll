@@ -13,6 +13,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app.h"
+#include "audio_file.h"
+#include "esp_timer.h"
+#include "http_stream.h"
 #include "nfc.h"
 #include "player.h"
 #include "settings.h"
@@ -156,6 +159,26 @@ static void run(int argc, char **argv)
                player_state_name(st.state), st.receiver, st.track_index + 1, st.track_count,
                st.track, (unsigned long)(st.position_ms / 1000),
                (unsigned long)(st.position_ms % 1000 / 100), st.volume);
+    } else if (strcmp(c, "bench") == 0 && argc >= 2) {
+        // Decode as fast as possible to measure decoder speed.
+        audio_file_t *f = is_http_url(argv[1]) ? http_audio_open(argv[1]) : audio_file_open(argv[1]);
+        if (!f) {
+            printf("cannot open %s\n", argv[1]);
+        } else {
+            static int16_t pcm[1152 * 2];
+            if (is_http_url(argv[1])) {
+                vTaskDelay(pdMS_TO_TICKS(1500)); // let the download get ahead
+            }
+            int64_t t0 = esp_timer_get_time();
+            size_t total = 0, n;
+            while ((n = audio_file_read(f, pcm, 1152)) > 0) {
+                total += n;
+            }
+            int64_t us = esp_timer_get_time() - t0;
+            audio_file_close(f);
+            printf("decoded %.2f s of audio in %.2f s (%.1fx realtime)\n", total / 44100.0,
+                   us / 1e6, (total / 44100.0) / (us / 1e6));
+        }
     } else if (strcmp(c, "heap") == 0) {
         printf("internal free %u (min %u), psram free %u\n",
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -200,6 +223,6 @@ void console_start()
         ESP_LOGE(TAG, "USB serial driver install failed");
         return;
     }
-    xTaskCreate(console_task, "console", 6 * 1024, nullptr, 3, nullptr);
+    xTaskCreate(console_task, "console", 16 * 1024, nullptr, 3, nullptr);
     ESP_LOGI(TAG, "console ready on USB (type help)");
 }

@@ -18,6 +18,21 @@ typedef struct audio_file audio_file_t;
 
 audio_file_t *audio_file_open(const char *path);
 
+/* A byte source other than a local file, e.g. an HTTP stream. Origins for
+ * seek: 0 = start, 1 = current, 2 = end. A forward-only source may fail
+ * backward seeks: opening and decoding front to back only needs forward
+ * ones. Return 0 from seek/tell on success. */
+typedef struct {
+    size_t (*read)(void *ctx, void *buf, size_t len);
+    int (*seek)(void *ctx, int64_t offset, int origin);
+    int (*tell)(void *ctx, int64_t *pos);
+    void (*close)(void *ctx); /* called by audio_file_close; may be NULL */
+} audio_io_t;
+
+/* name is only used for its extension (format). On failure io->close is
+ * called. */
+audio_file_t *audio_file_open_io(const audio_io_t *io, void *ctx, const char *name);
+
 /* Reads up to frames stereo frames into out (2 * frames samples). Returns
  * the number read; 0 at the end of the file or on error. */
 size_t audio_file_read(audio_file_t *f, int16_t *out, size_t frames);

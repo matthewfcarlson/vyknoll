@@ -1,7 +1,7 @@
 idf_component_register(
-    SRCS "main.cpp" "app.cpp" "console.cpp" "display.cpp" "i2c_bus.cpp" "nfc.cpp"
+    SRCS "main.cpp" "app.cpp" "console.cpp" "display.cpp" "http_stream.cpp" "i2c_bus.cpp" "nfc.cpp"
          "player.cpp" "receivers.cpp" "settings.cpp" "storage.cpp" "ui.cpp"
          "lv_mem_psram.c"
     PRIV_REQUIRES airplay_sender audio_decode esp_wifi esp_netif esp_event esp_timer
                   nvs_flash fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_i2c
-                  esp_driver_gpio esp_driver_usb_serial_jtag esp_lcd lvgl__lvgl)
+                  esp_driver_gpio esp_driver_usb_serial_jtag esp_lcd esp_http_client lvgl__lvgl)

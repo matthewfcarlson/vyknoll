@@ -51,12 +51,59 @@ static int srp_mode(int argc, char **argv)
     return 0;
 }
 
+/* Forward-only FILE source, to check decoders work on streams (HTTP). */
+typedef struct {
+    FILE *f;
+    int64_t pos;
+} fwd_t;
+static size_t fwd_read(void *c, void *buf, size_t n)
+{
+    fwd_t *x = c;
+    size_t r = fread(buf, 1, n, x->f);
+    x->pos += (int64_t)r;
+    return r;
+}
+static int fwd_seek(void *c, int64_t off, int origin)
+{
+    fwd_t *x = c;
+    int64_t target = origin == 0 ? off : origin == 1 ? x->pos + off : -1;
+    if (target < x->pos) {
+        fprintf(stderr, "backward/end seek refused (origin %d, off %lld)\n", origin, (long long)off);
+        return -1;
+    }
+    char tmp[4096];
+    while (x->pos < target) {
+        size_t want = (size_t)(target - x->pos) < sizeof(tmp) ? (size_t)(target - x->pos) : sizeof(tmp);
+        if (fwd_read(c, tmp, want) != want) return -1;
+    }
+    return 0;
+}
+static int fwd_tell(void *c, int64_t *p)
+{
+    *p = ((fwd_t *)c)->pos;
+    return 0;
+}
+static void fwd_close(void *c)
+{
+    fclose(((fwd_t *)c)->f);
+    free(c);
+}
+static const audio_io_t FWD_IO = {fwd_read, fwd_seek, fwd_tell, fwd_close};
+
 int main(int argc, char **argv)
 {
     if (getenv("AP_DEBUG")) ap_host_debug = 1;
     if (argc >= 5 && strcmp(argv[1], "--srp") == 0) return srp_mode(argc, argv);
-    if (argc >= 4 && strcmp(argv[1], "--decode") == 0) {
-        audio_file_t *f = audio_file_open(argv[2]);
+    if (argc >= 4 && (strcmp(argv[1], "--decode") == 0 || strcmp(argv[1], "--decode-fwd") == 0)) {
+        audio_file_t *f;
+        if (strcmp(argv[1], "--decode-fwd") == 0) {
+            fwd_t *x = calloc(1, sizeof(*x));
+            x->f = fopen(argv[2], "rb");
+            if (!x->f) return 1;
+            f = audio_file_open_io(&FWD_IO, x, argv[2]);
+        } else {
+            f = audio_file_open(argv[2]);
+        }
         FILE *out = fopen(argv[3], "wb");
         if (!f || !out) return 1;
         int16_t pcm[1024 * 2];

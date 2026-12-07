@@ -5,12 +5,14 @@
 #include <cstring>
 #include <dirent.h>
 #include <string>
+#include <strings.h>
 #include <sys/stat.h>
 #include <vector>
 
 #include "airplay_sender.h"
 #include "audio_file.h"
 #include "esp_timer.h"
+#include "http_stream.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -61,10 +63,8 @@ void update_status()
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(s_status.receiver, sizeof(s_status.receiver), "%s", s_connected_receiver);
     if (s_index >= 0 && s_index < (int)s_tracks.size()) {
-        const std::string &p = s_tracks[s_index];
-        size_t slash = p.find_last_of('/');
         snprintf(s_status.track, sizeof(s_status.track), "%s",
-                 p.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+                 url_display_name(s_tracks[s_index]).c_str());
     } else {
         s_status.track[0] = 0;
     }
@@ -78,6 +78,17 @@ void update_status()
 std::vector<std::string> collect_tracks(const char *path)
 {
     std::vector<std::string> out;
+    if (is_http_url(path)) {
+        size_t len = strlen(path);
+        const char *ext = strrchr(path, '.');
+        bool single = audio_file_is_supported(path) && path[len - 1] != '/';
+        bool playlist = ext && (strcasecmp(ext, ".m3u") == 0 || strcasecmp(ext, ".m3u8") == 0);
+        if (single && !playlist) {
+            out.emplace_back(path);
+            return out;
+        }
+        return http_list_tracks(path);
+    }
     struct stat st;
     if (stat(path, &st) != 0) {
         ESP_LOGE(TAG, "%s not found", path);
@@ -157,7 +168,8 @@ bool open_track(int index)
     close_file();
     s_frames_played = 0;
     while (index >= 0 && index < (int)s_tracks.size()) {
-        s_file = audio_file_open(s_tracks[index].c_str());
+        const char *p = s_tracks[index].c_str();
+        s_file = is_http_url(p) ? http_audio_open(p) : audio_file_open(p);
         if (s_file) {
             s_index = index;
             ESP_LOGI(TAG, "track %d/%d: %s (%u Hz, %u ch)", index + 1, (int)s_tracks.size(),
