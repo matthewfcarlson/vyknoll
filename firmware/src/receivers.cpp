@@ -7,6 +7,10 @@
 #include <strings.h>
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "lwip/inet.h"
+#include "nvs.h"
 #include "mdns.h"
 
 static const char *TAG = "receivers";
@@ -16,8 +20,81 @@ static const char *TAG = "receivers";
 static constexpr uint64_t PIN_REQUIRED = 0x8;
 static constexpr uint64_t LEGACY_PAIRING = 0x200;
 
+// Receivers seen by any scan, so a tag tap does not wait for mDNS.
+static Receiver s_cache[24];
+static size_t s_cache_count;
+static SemaphoreHandle_t s_cache_lock;
+
+static void cache_put(const Receiver &r)
+{
+    xSemaphoreTake(s_cache_lock, portMAX_DELAY);
+    size_t i = 0;
+    while (i < s_cache_count && strcasecmp(s_cache[i].name, r.name) != 0) {
+        i++;
+    }
+    if (i == s_cache_count) {
+        if (s_cache_count < sizeof(s_cache) / sizeof(s_cache[0])) {
+            s_cache_count++;
+        } else {
+            i = s_cache_count - 1; // full: replace the last entry
+        }
+    }
+    s_cache[i] = r;
+    xSemaphoreGive(s_cache_lock);
+}
+
+static bool cache_get(const char *name, Receiver *out)
+{
+    xSemaphoreTake(s_cache_lock, portMAX_DELAY);
+    bool found = false;
+    for (size_t i = 0; i < s_cache_count; i++) {
+        if (strcasecmp(s_cache[i].name, name) == 0) {
+            *out = s_cache[i];
+            found = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_cache_lock);
+    return found;
+}
+
+// The last address used is kept in NVS, so the first tap after boot can
+// connect straight away. Key: "rx:<name>" truncated to NVS's 15 chars is
+// ambiguous, so a single entry for the most recent receiver is stored.
+static void nvs_remember(const Receiver &r)
+{
+    nvs_handle_t h;
+    if (nvs_open("receivers", NVS_READWRITE, &h) == ESP_OK) {
+        Receiver old;
+        size_t len = sizeof(old);
+        if (nvs_get_blob(h, "last", &old, &len) != ESP_OK || len != sizeof(old) ||
+            memcmp(&old, &r, sizeof(r)) != 0) {
+            nvs_set_blob(h, "last", &r, sizeof(r));
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
+
+static void nvs_recall()
+{
+    nvs_handle_t h;
+    if (nvs_open("receivers", NVS_READONLY, &h) == ESP_OK) {
+        Receiver r;
+        size_t len = sizeof(r);
+        if (nvs_get_blob(h, "last", &r, &len) == ESP_OK && len == sizeof(r)) {
+            r.name[sizeof(r.name) - 1] = 0;
+            r.ip[sizeof(r.ip) - 1] = 0;
+            cache_put(r);
+        }
+        nvs_close(h);
+    }
+}
+
 bool receivers_init()
 {
+    s_cache_lock = xSemaphoreCreateMutex();
+    nvs_recall();
     esp_err_t err = mdns_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_init failed: %s", esp_err_to_name(err));
@@ -87,6 +164,9 @@ size_t receivers_scan(Receiver *out, size_t max, uint32_t timeout_ms)
         rx.playable = !(f & (PIN_REQUIRED | LEGACY_PAIRING)) && !(act && strcmp(act, "2") == 0);
     }
     mdns_query_results_free(results);
+    for (size_t i = 0; i < n; i++) {
+        cache_put(out[i]);
+    }
 
     std::sort(out, out + n, [](const Receiver &a, const Receiver &b) {
         return strcasecmp(a.name, b.name) < 0;
@@ -102,4 +182,33 @@ const Receiver *receivers_find(const Receiver *list, size_t count, const char *n
         }
     }
     return nullptr;
+}
+
+bool receivers_resolve(const char *name_or_ip, Receiver *out, bool fresh, uint32_t timeout_ms)
+{
+    in_addr addr;
+    if (inet_aton(name_or_ip, &addr)) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->name, sizeof(out->name), "%s", name_or_ip);
+        snprintf(out->ip, sizeof(out->ip), "%s", name_or_ip);
+        out->port = 7000;
+        out->playable = true;
+        return true;
+    }
+    if (!fresh && cache_get(name_or_ip, out)) {
+        return true;
+    }
+    static Receiver found[24];
+    size_t n = receivers_scan(found, 24, timeout_ms);
+    if (const Receiver *r = receivers_find(found, n, name_or_ip)) {
+        *out = *r;
+        return true;
+    }
+    return false;
+}
+
+void receivers_remember(const Receiver &r)
+{
+    cache_put(r);
+    nvs_remember(r);
 }

@@ -155,10 +155,11 @@ static void run(int argc, char **argv)
         app_tag_placed(argv[1]);
     } else if (strcmp(c, "status") == 0) {
         PlayerStatus st = player_status();
-        printf("state=%s receiver=%s track=%d/%d \"%s\" pos=%lu.%lus vol=%d\n",
+        printf("state=%s receiver=%s track=%d/%d \"%s\" pos=%lu.%lus/%lus vol=%d\n",
                player_state_name(st.state), st.receiver, st.track_index + 1, st.track_count,
                st.track, (unsigned long)(st.position_ms / 1000),
-               (unsigned long)(st.position_ms % 1000 / 100), st.volume);
+               (unsigned long)(st.position_ms % 1000 / 100),
+               (unsigned long)(st.duration_ms / 1000), st.volume);
     } else if (strcmp(c, "bench") == 0 && argc >= 2) {
         // Decode as fast as possible to measure decoder speed.
         audio_file_t *f = is_http_url(argv[1]) ? http_audio_open(argv[1]) : audio_file_open(argv[1]);

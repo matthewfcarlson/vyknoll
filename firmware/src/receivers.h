@@ -22,3 +22,11 @@ size_t receivers_scan(Receiver *out, size_t max, uint32_t timeout_ms);
 
 // Finds a receiver by name (case-insensitive) or IP among list.
 const Receiver *receivers_find(const Receiver *list, size_t count, const char *name_or_ip);
+
+// Address of a receiver by name or IP. Uses the address remembered from
+// earlier scans (in RAM and NVS) unless fresh is set; otherwise browses for
+// up to timeout_ms. A dotted IP is returned as is, on port 7000.
+bool receivers_resolve(const char *name_or_ip, Receiver *out, bool fresh, uint32_t timeout_ms);
+
+// Records a receiver that was connected to successfully (kept across reboots).
+void receivers_remember(const Receiver &r);

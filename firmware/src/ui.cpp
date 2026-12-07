@@ -235,9 +235,17 @@ void refresh(lv_timer_t *)
             t.resize(dot);
         }
         lv_label_set_text(s_title, t.c_str());
-        lv_label_set_text_fmt(s_subtitle, "Track %d of %d  -  %lu:%02lu", st.track_index + 1,
-                              st.track_count, (unsigned long)(st.position_ms / 60000),
-                              (unsigned long)(st.position_ms / 1000 % 60));
+        char pos[24];
+        snprintf(pos, sizeof(pos), "%lu:%02lu", (unsigned long)(st.position_ms / 60000),
+                 (unsigned long)(st.position_ms / 1000 % 60));
+        if (st.duration_ms > 0) {
+            size_t n = strlen(pos);
+            snprintf(pos + n, sizeof(pos) - n, " / %lu:%02lu",
+                     (unsigned long)(st.duration_ms / 60000),
+                     (unsigned long)(st.duration_ms / 1000 % 60));
+        }
+        lv_label_set_text_fmt(s_subtitle, "Track %d of %d  -  %s", st.track_index + 1,
+                              st.track_count, pos);
         lv_label_set_text(s_hint, st.state == PlayerState::Paused ? "Paused" : "");
     } else {
         lv_label_set_text(s_title, "Place a record");
@@ -246,7 +254,16 @@ void refresh(lv_timer_t *)
                                   : st.state == PlayerState::Error    ? "Could not play"
                                                                       : "");
     }
-    lv_bar_set_value(s_progress, 0, LV_ANIM_OFF);
+    int permille = 0;
+    if (active && st.duration_ms > 0) {
+        permille = (int)((uint64_t)st.position_ms * 1000 / st.duration_ms);
+    }
+    lv_bar_set_value(s_progress, permille > 1000 ? 1000 : permille, LV_ANIM_OFF);
+    if (active && st.duration_ms == 0) {
+        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_label_set_text(s_play_label,
                       st.state == PlayerState::Playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     if (st.volume != s_last_volume && !lv_obj_has_state(s_volume, LV_STATE_PRESSED)) {

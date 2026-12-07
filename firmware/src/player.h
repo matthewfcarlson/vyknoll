@@ -16,6 +16,7 @@ struct PlayerStatus {
     int track_count;
     int volume;      // 0..100
     uint32_t position_ms;
+    uint32_t duration_ms; // 0 if unknown (MP3 without a full scan)
 };
 
 void player_start();

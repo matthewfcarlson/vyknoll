@@ -72,6 +72,8 @@ void update_status()
     s_status.track_count = (int)s_tracks.size();
     s_status.volume = s_volume;
     s_status.position_ms = (uint32_t)(s_frames_played * 1000 / AP_SENDER_SAMPLE_RATE);
+    s_status.duration_ms =
+        s_file ? (uint32_t)(audio_file_length_frames(s_file) * 1000 / AP_SENDER_SAMPLE_RATE) : 0;
     xSemaphoreGive(s_lock);
 }
 
@@ -143,20 +145,26 @@ bool connect_to(const char *receiver)
     }
     disconnect();
 
-    // Resolve a name over mDNS; otherwise treat it as an IP address.
-    static Receiver found[24];
-    const char *ip = receiver;
-    uint16_t port = 7000;
-    size_t n = receivers_scan(found, 24, 1500);
-    if (const Receiver *r = receivers_find(found, n, receiver)) {
-        ip = r->ip;
-        port = r->port;
+    // A remembered address first (no mDNS wait); if that fails, browse
+    // again: the receiver may have a new address.
+    Receiver rx;
+    bool ok = false;
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        if (!receivers_resolve(receiver, &rx, attempt > 0, 3000)) {
+            if (attempt > 0) {
+                ESP_LOGE(TAG, "receiver %s not found", receiver);
+                return false;
+            }
+            continue;
+        }
+        ESP_LOGI(TAG, "connecting to %s (%s:%u)", receiver, rx.ip, rx.port);
+        ok = ap_sender_connect(s_sender, rx.ip, rx.port) == 0;
     }
-    ESP_LOGI(TAG, "connecting to %s (%s:%u)", receiver, ip, port);
-    if (ap_sender_connect(s_sender, ip, port) != 0) {
+    if (!ok) {
         ESP_LOGE(TAG, "could not connect to %s", receiver);
         return false;
     }
+    receivers_remember(rx);
     s_connected = true;
     snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%s", receiver);
     ap_sender_set_volume_pct(s_sender, (float)s_volume);
