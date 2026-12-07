@@ -10,6 +10,14 @@
 #include <string>
 #include <vector>
 
+// Title, artist and album of a track as Plex has them (converted streams
+// carry no tags, and Plex's are usually the better ones anyway).
+struct TrackInfo {
+    std::string title;
+    std::string artist;
+    std::string album;
+};
+
 struct PlexAlbum {
     std::string key; // ratingKey
     std::string title;
@@ -26,8 +34,19 @@ std::string plex_ref(const std::string &key);
 std::vector<PlexAlbum> plex_recent_albums(int count);
 
 // Track file URLs of an album, in disc and track order. Empty on failure.
-std::vector<std::string> plex_album_tracks(const char *ref_or_key);
+// If info is given, it gets one entry per returned URL.
+std::vector<std::string> plex_album_tracks(const char *ref_or_key,
+                                           std::vector<TrackInfo> *info = nullptr);
 
 // True if url is on the Plex server (the HTTP code then sends the token).
 bool plex_owns_url(const char *url);
 const char *plex_token();
+
+// Sets the token (and, for the transcoder, client headers) on a request
+// to url on the Plex server.
+typedef struct esp_http_client *esp_http_client_handle_t;
+void plex_add_headers(esp_http_client_handle_t client, const char *url);
+
+// Call before fetching a track URL: a Plex transcode needs a decision
+// request first. Does nothing for other URLs.
+void plex_before_open(const char *url);

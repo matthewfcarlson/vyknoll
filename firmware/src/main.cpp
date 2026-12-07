@@ -60,6 +60,15 @@ static void wifi_start()
     strncpy(reinterpret_cast<char *>(cfg.sta.ssid), CONFIG_VYKNOLL_WIFI_SSID, sizeof(cfg.sta.ssid));
     strncpy(reinterpret_cast<char *>(cfg.sta.password), CONFIG_VYKNOLL_WIFI_PASSWORD,
             sizeof(cfg.sta.password));
+    // Scan every channel and join the strongest access point with this
+    // SSID. The default (fast scan) takes the first one found, which in a
+    // house with several access points can be a distant one: -77 dBm and
+    // pings of up to 1.8 s were seen that way.
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    // Let the access points steer us (802.11k/v) as signal changes.
+    cfg.sta.rm_enabled = 1;
+    cfg.sta.btm_enabled = 1;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());

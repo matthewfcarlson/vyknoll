@@ -47,13 +47,14 @@ esp_http_client_handle_t open_at(const Stream *s, int64_t from, int64_t *total)
     esp_http_client_config_t cfg = {};
     cfg.url = s->url.c_str();
     cfg.timeout_ms = 10000;
+    cfg.buffer_size_tx = 2048; // long Plex URLs and headers
     cfg.buffer_size = 4096;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         return nullptr;
     }
     if (plex_owns_url(s->url.c_str())) {
-        esp_http_client_set_header(client, "X-Plex-Token", plex_token());
+        plex_add_headers(client, s->url.c_str());
     }
     if (from > 0) {
         char range[48];
@@ -88,6 +89,9 @@ void download_task(void *arg)
     int64_t total = -1;
     int64_t received = 0;
     int resumes = 0;
+    if (chunk) {
+        plex_before_open(s->url.c_str());
+    }
     esp_http_client_handle_t client = chunk ? open_at(s, 0, &total) : nullptr;
     bool ok = client != nullptr;
     while (ok && !(xEventGroupGetBits(s->events) & EV_STOP)) {
@@ -195,9 +199,10 @@ bool http_get_text(const char *url, std::string &out)
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.timeout_ms = 10000;
+    cfg.buffer_size_tx = 2048; // long Plex URLs and headers
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client && plex_owns_url(url)) {
-        esp_http_client_set_header(client, "X-Plex-Token", plex_token());
+        plex_add_headers(client, url);
     }
     if (!client || esp_http_client_open(client, 0) != ESP_OK) {
         if (client) {

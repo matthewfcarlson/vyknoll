@@ -120,6 +120,7 @@ std::vector<std::string> split_rooms(const char *list)
     return out;
 }
 std::vector<std::string> s_tracks;
+std::vector<TrackInfo> s_track_info; // from the library (Plex); may be empty
 int s_index;
 audio_file_t *s_file;
 uint64_t s_frames_played;
@@ -204,7 +205,11 @@ void update_status()
     s_status.album[0] = 0;
     if (s_index >= 0 && s_index < (int)s_tracks.size()) {
         const audio_meta_t *m = s_file ? audio_file_meta(s_file) : nullptr;
-        if (m && m->title[0]) {
+        const TrackInfo *lib =
+            s_index < (int)s_track_info.size() ? &s_track_info[s_index] : nullptr;
+        if (lib && !lib->title.empty()) {
+            snprintf(s_status.track, sizeof(s_status.track), "%s", lib->title.c_str());
+        } else if (m && m->title[0]) {
             snprintf(s_status.track, sizeof(s_status.track), "%s", m->title);
         } else {
             std::string name = url_display_name(s_tracks[s_index]);
@@ -214,7 +219,10 @@ void update_status()
             }
             snprintf(s_status.track, sizeof(s_status.track), "%s", name.c_str());
         }
-        if (m) {
+        if (lib) {
+            snprintf(s_status.artist, sizeof(s_status.artist), "%s", lib->artist.c_str());
+            snprintf(s_status.album, sizeof(s_status.album), "%s", lib->album.c_str());
+        } else if (m) {
             snprintf(s_status.artist, sizeof(s_status.artist), "%s", m->artist);
             snprintf(s_status.album, sizeof(s_status.album), "%s", m->album);
         }
@@ -230,11 +238,12 @@ void update_status()
     xSemaphoreGive(s_lock);
 }
 
-std::vector<std::string> collect_tracks(const char *path)
+std::vector<std::string> collect_tracks(const char *path, std::vector<TrackInfo> *info)
 {
     std::vector<std::string> out;
+    info->clear();
     if (is_plex_ref(path)) {
-        return plex_album_tracks(path);
+        return plex_album_tracks(path, info);
     }
     if (is_http_url(path)) {
         size_t len = strlen(path);
@@ -626,6 +635,7 @@ void finish_playlist()
         prune_members();
     }
     s_tracks.clear();
+        s_track_info.clear();
     s_index = -1;
     s_idle_since = esp_timer_get_time();
     set_state(PlayerState::Idle);
@@ -638,7 +648,7 @@ void handle(const Command &c)
     case Cmd::Play: {
         prefetch_cancel();
         close_file();
-        s_tracks = collect_tracks(c.path);
+        s_tracks = collect_tracks(c.path, &s_track_info);
         if (s_tracks.empty()) {
             ESP_LOGE(TAG, "nothing playable in %s", c.path);
             set_state(PlayerState::Error);
@@ -653,7 +663,9 @@ void handle(const Command &c)
         if (open_track(0)) {
             set_state(PlayerState::Playing);
         } else {
+            ESP_LOGE(TAG, "no track of %s could be opened", c.path);
             finish_playlist();
+            set_state(PlayerState::Error); // "Could not play" on screen
         }
         break;
     }
@@ -664,6 +676,7 @@ void handle(const Command &c)
             ap_group_flush(s_group, s_member_count);
         }
         s_tracks.clear();
+        s_track_info.clear();
         s_index = -1;
         s_idle_since = esp_timer_get_time();
         set_state(PlayerState::Idle);
@@ -708,6 +721,7 @@ void handle(const Command &c)
                 close_file();
                 prefetch_cancel();
                 s_tracks.clear();
+        s_track_info.clear();
                 s_index = -1;
                 set_state(PlayerState::Idle);
             }
@@ -773,6 +787,7 @@ void player_task(void *)
                 ESP_LOGE(TAG, "stream failed: no rooms left");
                 disconnect();
                 s_tracks.clear();
+        s_track_info.clear();
                 set_state(PlayerState::Error);
                 update_status();
                 continue;

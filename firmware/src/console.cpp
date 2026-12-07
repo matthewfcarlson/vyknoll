@@ -11,6 +11,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app.h"
@@ -210,6 +211,30 @@ static void run(int argc, char **argv)
         }
     } else if (strcmp(c, "album") == 0 && argc >= 2) {
         app_play_album(argv[1]); // as if its tag were placed
+    } else if (strcmp(c, "wifi") == 0) {
+        wifi_ap_record_t ap = {};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            printf("ssid %s, channel %d, rssi %d dBm, bssid %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   (const char *)ap.ssid, ap.primary, ap.rssi, ap.bssid[0], ap.bssid[1],
+                   ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+        } else {
+            printf("not connected\n");
+        }
+        if (argc > 1 && strcmp(argv[1], "scan") == 0) {
+            wifi_scan_config_t sc = {};
+            if (esp_wifi_scan_start(&sc, true) == ESP_OK) {
+                uint16_t n = 20;
+                wifi_ap_record_t recs[20];
+                esp_wifi_scan_get_ap_records(&n, recs);
+                for (int i = 0; i < n; i++) {
+                    if (strcmp((const char *)recs[i].ssid, (const char *)ap.ssid) == 0) {
+                        printf("  %02x:%02x:%02x:%02x:%02x:%02x ch %2d %d dBm\n", recs[i].bssid[0],
+                               recs[i].bssid[1], recs[i].bssid[2], recs[i].bssid[3],
+                               recs[i].bssid[4], recs[i].bssid[5], recs[i].primary, recs[i].rssi);
+                    }
+                }
+            }
+        }
     } else if (strcmp(c, "albumsui") == 0) {
         ui_open_albums();
     } else if (strcmp(c, "rooms") == 0) {
