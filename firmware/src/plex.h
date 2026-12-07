@@ -27,6 +27,10 @@ struct PlexAlbum {
 
 bool plex_configured();
 
+// Test hook (console "plex off"): act as if the server were unreachable.
+void plex_set_offline(bool offline);
+bool plex_offline();
+
 // "plex:<key>" references.
 bool is_plex_ref(const char *ref);
 std::string plex_ref(const std::string &key);

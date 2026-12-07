@@ -115,6 +115,7 @@ static void run(int argc, char **argv)
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
                "cache:    cache (tracks on the SD card)\n"
                "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
+               "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
@@ -208,6 +209,9 @@ static void run(int argc, char **argv)
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
     } else if (strcmp(c, "touchlog") == 0) {
         display_touch_log(argc < 2 || strcmp(argv[1], "off") != 0);
+    } else if (strcmp(c, "plex") == 0 && argc >= 2) {
+        plex_set_offline(strcmp(argv[1], "off") == 0);
+        printf("plex server %s\n", plex_offline() ? "treated as down" : "in use");
     } else if (strcmp(c, "albums") == 0) {
         for (const auto &a : plex_recent_albums(argc > 1 ? atoi(argv[1]) : 20)) {
             printf("  %-12s %s - %s\n", plex_ref(a.key).c_str(), a.artist.c_str(), a.title.c_str());

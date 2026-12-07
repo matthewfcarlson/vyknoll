@@ -60,7 +60,7 @@ uint8_t *load_file(const std::string &path, size_t *len)
 
 uint8_t *fetch(const std::string &thumb, size_t *len)
 {
-    if (!plex_configured()) {
+    if (!plex_configured() || plex_offline()) {
         return nullptr;
     }
     std::string enc;

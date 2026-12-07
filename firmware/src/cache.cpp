@@ -224,7 +224,8 @@ bool fetch(Entry *e, uint8_t *wbuf)
     }
     bool ok = false;
     int fd = -1;
-    if (esp_http_client_open(client, 0) == ESP_OK) {
+    bool offline = plex_offline() && plex_owns_url(url.c_str()); // console test hook
+    if (!offline && esp_http_client_open(client, 0) == ESP_OK) {
         int64_t len = esp_http_client_fetch_headers(client);
         int status = esp_http_client_get_status_code(client);
         if (status == 200 && from > 0) {

@@ -1,8 +1,11 @@
 #include "plex.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -10,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "sdkconfig.h"
+#include "storage.h"
 
 static const char *TAG = "plex";
 
@@ -34,13 +38,75 @@ void json_hooks()
     }
 }
 
+// Plex answers saved on the SD card, so albums whose tracks are cached
+// still play (and the album list still shows) while the server is off.
+constexpr const char *SAVE_DIR = STORAGE_ROOT "/vyknoll/plex";
+
+void save_answer(const char *name, const std::string &body)
+{
+    if (!name || !storage_mounted()) {
+        return;
+    }
+    mkdir(STORAGE_ROOT "/vyknoll", 0755);
+    mkdir(SAVE_DIR, 0755);
+    std::string path = std::string(SAVE_DIR) + "/" + name;
+    std::string tmp = path + ".part";
+    FILE *f = fopen(tmp.c_str(), "wb");
+    bool ok = f && fwrite(body.data(), 1, body.size(), f) == body.size();
+    if (f && fclose(f) != 0) {
+        ok = false;
+    }
+    unlink(path.c_str()); // FAT's rename does not replace
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+    }
+}
+
+cJSON *load_answer(const char *name)
+{
+    if (!name || !storage_mounted()) {
+        return nullptr;
+    }
+    std::string path = std::string(SAVE_DIR) + "/" + name;
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) {
+        return nullptr;
+    }
+    std::string body;
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        body.append(buf, n);
+    }
+    fclose(f);
+    cJSON *doc = cJSON_ParseWithLength(body.data(), body.size());
+    if (doc) {
+        ESP_LOGW(TAG, "server unavailable: using the saved %s", name);
+    }
+    return doc;
+}
+
+cJSON *get_json_live(const std::string &path, const char *save_as);
+
 // GET a Plex API path as JSON. Returns the parsed document or nullptr.
-cJSON *get_json(const std::string &path)
+// save_as: also keep the answer on the card under that name, and fall back
+// to the saved copy when the server cannot be reached.
+cJSON *get_json(const std::string &path, const char *save_as = nullptr)
 {
     if (!plex_configured()) {
         return nullptr;
     }
     json_hooks();
+    cJSON *doc = get_json_live(path, save_as);
+    return doc ? doc : load_answer(save_as);
+}
+
+cJSON *get_json_live(const std::string &path, const char *save_as)
+{
+    if (plex_offline()) {
+        ESP_LOGE(TAG, "%s: cannot connect to the Plex server (offline test)", path.c_str());
+        return nullptr;
+    }
     std::string url = std::string(CONFIG_VYKNOLL_PLEX_URL) + path;
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
@@ -67,6 +133,8 @@ cJSON *get_json(const std::string &path)
             doc = cJSON_ParseWithLength(body.data(), body.size());
             if (!doc) {
                 ESP_LOGE(TAG, "%s: bad JSON (%u bytes)", path.c_str(), (unsigned)body.size());
+            } else {
+                save_answer(save_as, body);
             }
         } else {
             ESP_LOGE(TAG, "%s: HTTP %d%s", path.c_str(), status,
@@ -104,7 +172,7 @@ std::string music_section()
     if (!cached.empty()) {
         return cached;
     }
-    cJSON *doc = get_json("/library/sections");
+    cJSON *doc = get_json("/library/sections", "sections.json");
     if (!doc) {
         return "";
     }
@@ -130,6 +198,18 @@ std::string music_section()
 }
 
 } // namespace
+
+static bool s_offline;
+
+void plex_set_offline(bool offline)
+{
+    s_offline = offline;
+}
+
+bool plex_offline()
+{
+    return s_offline;
+}
 
 bool plex_configured()
 {
@@ -181,7 +261,7 @@ void plex_before_open(const char *url)
     // A transcode is only reliably accepted after a decision request with
     // the same parameters and session (what Plex's own clients do).
     static const char START[] = "/music/:/transcode/universal/start.mp3?";
-    const char *p = plex_owns_url(url) ? strstr(url, START) : nullptr;
+    const char *p = plex_owns_url(url) && !plex_offline() ? strstr(url, START) : nullptr;
     if (!p) {
         return;
     }
@@ -214,7 +294,7 @@ std::vector<PlexAlbum> plex_recent_albums(int count)
              "/library/sections/%s/all?type=9&sort=addedAt:desc"
              "&X-Plex-Container-Start=0&X-Plex-Container-Size=%d",
              section.c_str(), count);
-    cJSON *doc = get_json(path);
+    cJSON *doc = get_json(path, "recent.json");
     if (!doc) {
         return out;
     }
@@ -231,7 +311,11 @@ std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<T
 {
     std::vector<std::string> out;
     const char *key = is_plex_ref(ref_or_key) ? ref_or_key + strlen(REF_PREFIX) : ref_or_key;
-    cJSON *doc = get_json(std::string("/library/metadata/") + key + "/children");
+    char save_as[40];
+    bool numeric = key[0] && strspn(key, "0123456789") == strlen(key);
+    snprintf(save_as, sizeof(save_as), "album_%.24s.json", key);
+    cJSON *doc = get_json(std::string("/library/metadata/") + key + "/children",
+                         numeric ? save_as : nullptr);
     if (!doc) {
         return out;
     }
