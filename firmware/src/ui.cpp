@@ -10,7 +10,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
+#include "app.h"
 #include "player.h"
+#include "plex.h"
 #include "receivers.h"
 #include "settings.h"
 
@@ -37,6 +39,8 @@ lv_obj_t *s_hint;
 lv_obj_t *s_play_label;
 lv_obj_t *s_volume;
 lv_obj_t *s_progress;
+lv_obj_t *s_transport; // prev / play / next: shown only with a record on
+lv_obj_t *s_browse;    // "Browse albums": shown when idle
 
 lv_obj_t *s_rooms;      // room picker screen
 lv_obj_t *s_room_list;
@@ -170,15 +174,6 @@ void add_tile(lv_obj_t *grid, const Receiver &rx, bool on)
     // One line, cut with "..." (LONG_DOT needs a fixed height).
     lv_obj_set_size(name, TILE_W - 16, lv_font_get_line_height(&lv_font_montserrat_20));
 
-    if (!rx.playable) {
-        // Needs a PIN or HomeKit pairing, which Vyknoll does not do.
-        lv_obj_t *note = lv_label_create(tile);
-        lv_label_set_text(note, "Needs pairing");
-        lv_obj_set_style_text_font(note, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_opa(tile, LV_OPA_40, 0);
-        paint_tile(tile);
-        return;
-    }
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CHECKABLE);
     if (on) {
@@ -197,15 +192,16 @@ void fill_grid()
     size_t n = receivers_known(list, 24);
     lv_obj_clean(s_room_list);
     auto rooms = settings_rooms();
-    // Playable speakers first, then the ones that need pairing.
-    for (int pass = 0; pass < 2; pass++) {
-        for (size_t i = 0; i < n; i++) {
-            if (list[i].playable == (pass == 0)) {
-                add_tile(s_room_list, list[i], room_selected(rooms, list[i].name));
-            }
+    // Speakers that need a PIN or HomeKit pairing are left out: Vyknoll
+    // only does transient pairing.
+    size_t shown = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (list[i].playable) {
+            add_tile(s_room_list, list[i], room_selected(rooms, list[i].name));
+            shown++;
         }
     }
-    if (n == 0) {
+    if (shown == 0) {
         lv_obj_t *l = lv_label_create(s_room_list);
         lv_label_set_text(l, "Looking for speakers...");
         lv_obj_set_style_text_color(l, lv_color_hex(MUTED), 0);
@@ -275,6 +271,127 @@ void build_rooms()
     lv_obj_set_scrollbar_mode(s_room_list, LV_SCROLLBAR_MODE_OFF);
 }
 
+// ---------------------------------------------------------------- albums
+//
+// Sample albums from Plex: tapping one does what placing its record does.
+
+lv_obj_t *s_albums;      // album list screen
+lv_obj_t *s_album_list;
+std::vector<PlexAlbum> s_album_cache; // owned by the LVGL side (under DisplayLock)
+constexpr int ALBUM_COUNT = 40;
+
+void album_chosen(lv_event_t *e)
+{
+    const char *key = static_cast<const char *>(lv_event_get_user_data(e));
+    lv_screen_load(s_main);
+    if (!app_play_album(plex_ref(key).c_str())) {
+        open_rooms(nullptr); // no room yet: pick one first
+    }
+}
+
+void fill_albums()
+{
+    lv_obj_clean(s_album_list);
+    if (s_album_cache.empty()) {
+        lv_obj_t *l = lv_label_create(s_album_list);
+        lv_label_set_text(l, plex_configured() ? "Loading albums..."
+                                               : "Plex is not set up (menuconfig: Vyknoll)");
+        lv_obj_set_style_text_color(l, lv_color_hex(MUTED), 0);
+        return;
+    }
+    for (const auto &a : s_album_cache) {
+        lv_obj_t *row = lv_obj_create(s_album_list);
+        lv_obj_set_size(row, lv_pct(100), 72);
+        lv_obj_set_style_radius(row, 16, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(SURFACE), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(ACCENT), LV_STATE_PRESSED);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *title = lv_label_create(row);
+        lv_label_set_text(title, a.title.c_str());
+        lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(title, 416, lv_font_get_line_height(&lv_font_montserrat_20));
+        lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(title, lv_color_hex(TEXT), 0);
+        lv_obj_set_pos(title, 16, 12);
+        lv_obj_t *artist = lv_label_create(row);
+        lv_label_set_text(artist, a.artist.c_str());
+        lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(artist, 416, lv_font_get_line_height(&lv_font_montserrat_14));
+        lv_obj_set_style_text_font(artist, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(artist, lv_color_hex(MUTED), 0);
+        lv_obj_set_pos(artist, 16, 42);
+
+        char *key = strdup(a.key.c_str());
+        lv_obj_add_event_cb(row, album_chosen, LV_EVENT_CLICKED, key);
+        lv_obj_add_event_cb(
+            row, [](lv_event_t *e) { free(lv_event_get_user_data(e)); }, LV_EVENT_DELETE, key);
+    }
+}
+
+void albums_task(void *)
+{
+    auto *list = new std::vector<PlexAlbum>(plex_recent_albums(ALBUM_COUNT));
+    {
+        DisplayLock lock;
+        if (!list->empty()) {
+            s_album_cache = std::move(*list);
+            if (lv_screen_active() == s_albums) {
+                fill_albums();
+            }
+        }
+    }
+    delete list;
+    vTaskDelete(nullptr);
+}
+
+void open_albums(lv_event_t *)
+{
+    fill_albums();
+    lv_screen_load(s_albums);
+    if (plex_configured()) {
+        xTaskCreate(albums_task, "albums", 6 * 1024, nullptr, 3, nullptr);
+    }
+}
+
+void build_albums()
+{
+    s_albums = lv_obj_create(nullptr);
+    style_screen(s_albums);
+    lv_obj_set_style_pad_all(s_albums, 16, 0);
+    lv_obj_remove_flag(s_albums, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *title = lv_label_create(s_albums);
+    lv_label_set_text(title, "Albums");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 8);
+
+    lv_obj_t *back = lv_button_create(s_albums);
+    lv_obj_set_size(back, 48, 48);
+    lv_obj_set_style_bg_color(back, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(back, 0, 0);
+    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_t *x = lv_label_create(back);
+    lv_label_set_text(x, LV_SYMBOL_CLOSE);
+    lv_obj_center(x);
+    lv_obj_add_event_cb(
+        back, [](lv_event_t *) { lv_screen_load(s_main); }, LV_EVENT_CLICKED, nullptr);
+
+    s_album_list = lv_obj_create(s_albums);
+    lv_obj_set_size(s_album_list, 448, 392);
+    lv_obj_align(s_album_list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_opa(s_album_list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_album_list, 0, 0);
+    lv_obj_set_style_pad_all(s_album_list, 0, 0);
+    lv_obj_set_style_pad_row(s_album_list, 8, 0);
+    lv_obj_set_flex_flow(s_album_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_album_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_album_list, LV_SCROLLBAR_MODE_OFF);
+}
+
 // ---------------------------------------------------------------- now playing
 
 void build_main()
@@ -328,15 +445,37 @@ void build_main()
     lv_obj_set_style_text_color(s_hint, lv_color_hex(MUTED), 0);
     lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 220);
 
-    // Transport
-    lv_obj_t *prev = make_button(s_main, LV_SYMBOL_PREV, 72, [](lv_event_t *) { player_prev(); });
-    lv_obj_align(prev, LV_ALIGN_CENTER, -112, 60);
+    // Transport, in a transparent row so it hides as one.
+    s_transport = lv_obj_create(s_main);
+    lv_obj_set_size(s_transport, 432, 110);
+    lv_obj_align(s_transport, LV_ALIGN_CENTER, 0, 60);
+    lv_obj_set_style_bg_opa(s_transport, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_transport, 0, 0);
+    lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *prev =
+        make_button(s_transport, LV_SYMBOL_PREV, 72, [](lv_event_t *) { player_prev(); });
+    lv_obj_align(prev, LV_ALIGN_CENTER, -112, 0);
     lv_obj_t *play =
-        make_button(s_main, LV_SYMBOL_PLAY, 96, [](lv_event_t *) { player_pause(); });
-    lv_obj_align(play, LV_ALIGN_CENTER, 0, 60);
+        make_button(s_transport, LV_SYMBOL_PLAY, 96, [](lv_event_t *) { player_pause(); });
+    lv_obj_align(play, LV_ALIGN_CENTER, 0, 0);
     s_play_label = lv_obj_get_child(play, 0);
-    lv_obj_t *next = make_button(s_main, LV_SYMBOL_NEXT, 72, [](lv_event_t *) { player_next(); });
-    lv_obj_align(next, LV_ALIGN_CENTER, 112, 60);
+    lv_obj_t *next =
+        make_button(s_transport, LV_SYMBOL_NEXT, 72, [](lv_event_t *) { player_next(); });
+    lv_obj_align(next, LV_ALIGN_CENTER, 112, 0);
+
+    // With no record on: a way to play one without a tag.
+    s_browse = lv_button_create(s_main);
+    lv_obj_set_size(s_browse, 280, 64);
+    lv_obj_align(s_browse, LV_ALIGN_CENTER, 0, 60);
+    lv_obj_set_style_bg_color(s_browse, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_bg_color(s_browse, lv_color_hex(ACCENT), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(s_browse, 32, 0);
+    lv_obj_set_style_shadow_width(s_browse, 0, 0);
+    lv_obj_t *bl = lv_label_create(s_browse);
+    lv_label_set_text(bl, LV_SYMBOL_LIST "  Browse albums");
+    lv_obj_set_style_text_font(bl, &lv_font_montserrat_20, 0);
+    lv_obj_center(bl);
+    lv_obj_add_event_cb(s_browse, open_albums, LV_EVENT_CLICKED, nullptr);
 
     // Volume
     lv_obj_t *vol_icon = lv_label_create(s_main);
@@ -393,13 +532,20 @@ void refresh(lv_timer_t *)
         permille = (int)((uint64_t)st.position_ms * 1000 / st.duration_ms);
     }
     lv_bar_set_value(s_progress, permille > 1000 ? 1000 : permille, LV_ANIM_OFF);
-    if (active && st.duration_ms == 0) {
+    if (!active || st.duration_ms == 0) {
         lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
     }
     lv_label_set_text(s_play_label,
                       st.state == PlayerState::Playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+    if (active) {
+        lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+    }
     if (st.volume != s_last_volume && !lv_obj_has_state(s_volume, LV_STATE_PRESSED)) {
         lv_slider_set_value(s_volume, st.volume, LV_ANIM_OFF);
         s_last_volume = st.volume;
@@ -413,9 +559,16 @@ void ui_start()
     DisplayLock lock;
     build_main();
     build_rooms();
+    build_albums();
     lv_screen_load(s_main);
     refresh(nullptr);
     lv_timer_create(refresh, 500, nullptr);
+}
+
+void ui_open_albums()
+{
+    DisplayLock lock;
+    open_albums(nullptr);
 }
 
 void ui_open_rooms()

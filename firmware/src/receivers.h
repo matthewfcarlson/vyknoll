@@ -42,5 +42,5 @@ void receivers_remember(const Receiver &r);
 size_t receivers_known(Receiver *out, size_t max);
 
 // Scans and merges the result into the known list. Returns true if the list
-// changed. Runs by itself every few minutes once receivers_init() is done.
+// changed. Runs by itself every minute once receivers_init() is done.
 bool receivers_refresh(uint32_t timeout_ms);

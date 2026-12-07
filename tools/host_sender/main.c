@@ -146,7 +146,7 @@ int main(int argc, char **argv)
         }
     }
 
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:48:4F:53"}; /* not the boards' */
     enum { MAX_RX = 8 };
     ap_sender_t *group[MAX_RX] = {0};
     char *ips[MAX_RX];

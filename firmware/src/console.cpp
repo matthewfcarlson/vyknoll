@@ -210,6 +210,8 @@ static void run(int argc, char **argv)
         }
     } else if (strcmp(c, "album") == 0 && argc >= 2) {
         app_play_album(argv[1]); // as if its tag were placed
+    } else if (strcmp(c, "albumsui") == 0) {
+        ui_open_albums();
     } else if (strcmp(c, "rooms") == 0) {
         ui_open_rooms();
     } else if (strcmp(c, "lcdcmd") == 0 && argc >= 2) {

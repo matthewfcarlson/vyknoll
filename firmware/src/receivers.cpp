@@ -105,11 +105,12 @@ static void nvs_recall()
 ReceiverKind receiver_kind(const char *model)
 {
     auto starts = [&](const char *p) { return strncmp(model, p, strlen(p)) == 0; };
-    if (starts("AudioAccessory5,")) {
+    // 5,x is the HomePod mini, 11,x the second mini; 1,x and 6,x are the
+    // full-size HomePods. Unknown numbers get the full-size icon.
+    if (starts("AudioAccessory5,") || starts("AudioAccessory11,")) {
         return ReceiverKind::HomePodMini;
     }
     if (starts("AudioAccessory")) {
-        // 1,x first generation, 6,x second; newer numbers are not known yet.
         return ReceiverKind::HomePod;
     }
     if (starts("HomeAccessory")) {
@@ -221,11 +222,11 @@ bool receivers_refresh(uint32_t timeout_ms)
 
 static void refresh_task(void *)
 {
-    // First pass soon after boot (once Wi-Fi is up), then every 5 minutes.
+    // First pass soon after boot (once Wi-Fi is up), then every minute.
     vTaskDelay(pdMS_TO_TICKS(5000));
     for (;;) {
         receivers_refresh(3000);
-        vTaskDelay(pdMS_TO_TICKS(5 * 60 * 1000));
+        vTaskDelay(pdMS_TO_TICKS(60 * 1000));
     }
 }
 

@@ -11,6 +11,7 @@
 
 #include "airplay_sender.h"
 #include "audio_file.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "http_stream.h"
 #include "plex.h"
@@ -306,11 +307,27 @@ void disconnect()
     }
 }
 
+// Our AirPlay device ID: the Wi-Fi MAC, marked locally administered, so
+// every board (and the host tool, which uses its own) is a distinct sender
+// to the receivers.
+const char *device_id()
+{
+    static char id[18];
+    if (!id[0]) {
+        uint8_t mac[6] = {};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        mac[0] |= 0x02;
+        snprintf(id, sizeof(id), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
+                 mac[3], mac[4], mac[5]);
+    }
+    return id;
+}
+
 // A new session with one room, or nullptr. A remembered address first (no
 // mDNS wait); if that fails, browse again: the receiver may have moved.
 ap_sender_t *connect_room(const char *room)
 {
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id()};
     ap_sender_t *s = ap_sender_create(&cfg);
     if (!s) {
         return nullptr;
