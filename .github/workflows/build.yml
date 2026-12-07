@@ -1,0 +1,54 @@
+name: Build
+
+# Builds the firmware and the host AirPlay sender on every push and pull
+# request. Releases and OTA will get their own tag-triggered workflow, along
+# the lines of eink_pictureframe's release-firmware.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'dependencies.lock') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      # Wi-Fi credentials stay empty: they are only set locally in menuconfig.
+      - name: Build firmware
+        run: pio run -e matouch-s3-4in
+
+      # Uses the mbedTLS sources that PlatformIO's ESP-IDF package installed.
+      - name: Build host sender
+        run: |
+          cmake -S tools/host_sender -B build/host_sender
+          cmake --build build/host_sender -j
+
+      - name: Decoder self-check
+        run: |
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=2" -ac 1 -ar 48000 t.flac
+          build/host_sender/ap_send --decode t.flac a.raw
+          build/host_sender/ap_send --decode-fwd t.flac b.raw
+          cmp a.raw b.raw
+          test "$(stat -c %s a.raw)" -eq $((88200 * 4))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-matouch-s3-4in
+          path: |
+            .pio/build/matouch-s3-4in/firmware.bin
+            .pio/build/matouch-s3-4in/bootloader.bin
+            .pio/build/matouch-s3-4in/partitions.bin

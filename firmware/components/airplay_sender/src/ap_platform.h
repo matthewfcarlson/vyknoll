@@ -23,7 +23,21 @@ extern int ap_host_debug;
 #define AP_LOGW(tag, fmt, ...) AP_LOG_("W", tag, fmt, ##__VA_ARGS__)
 #define AP_LOGI(tag, fmt, ...) AP_LOG_("I", tag, fmt, ##__VA_ARGS__)
 #define AP_LOGD(tag, fmt, ...) do { if (ap_host_debug) AP_LOG_("D", tag, fmt, ##__VA_ARGS__); } while (0)
+#ifdef __linux__
+#include <sys/random.h>
+static inline void ap_random(void *buf, size_t len)
+{
+    /* getrandom only returns short for requests over 256 bytes. */
+    for (size_t off = 0; off < len;) {
+        ssize_t n = getrandom((char *)buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+        }
+    }
+}
+#else
 static inline void ap_random(void *buf, size_t len) { arc4random_buf(buf, len); }
+#endif
 #endif
 
 #include <time.h>
