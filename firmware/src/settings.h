@@ -15,6 +15,8 @@ std::vector<std::string> settings_rooms();
 void settings_set_rooms(const std::vector<std::string> &rooms);
 std::string settings_room();
 void settings_set_room(const char *room); // just this one room
+// The rooms as one comma-separated string, as player_play() takes them.
+std::string settings_rooms_joined();
 
 int settings_volume();
 void settings_set_volume(int pct);

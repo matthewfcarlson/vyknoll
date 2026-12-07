@@ -32,9 +32,9 @@ void app_tag_placed(const char *uid_hex)
         ESP_LOGW(TAG, "tag %s has no album; assign one with: learn <path>", uid_hex);
         return;
     }
-    std::string room = settings_room();
+    std::string room = settings_rooms_joined();
     if (room.empty()) {
-        ESP_LOGW(TAG, "no room selected; set one with: room <name>");
+        ESP_LOGW(TAG, "no room selected; pick one on screen or with: room <name>[,<name>...]");
         return;
     }
     ESP_LOGI(TAG, "tag %s -> %s on %s", uid_hex, path.c_str(), room.c_str());

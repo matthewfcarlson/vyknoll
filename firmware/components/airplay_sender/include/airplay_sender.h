@@ -73,6 +73,32 @@ int ap_sender_idle(ap_sender_t *s, int ms);
 /* TEARDOWN and close everything. Safe to call more than once. */
 void ap_sender_disconnect(ap_sender_t *s);
 
+/* 1 while the session is up. */
+int ap_sender_connected(const ap_sender_t *s);
+const char *ap_sender_remote_ip(const ap_sender_t *s);
+
+/* Groups: several receivers playing one stream in sync. Each member is a
+ * connected sender; NULL or disconnected entries are skipped. Members share
+ * one timeline: a sample plays at the same moment on our NTP clock on every
+ * receiver, and each receiver syncs to that clock on its own.
+ *
+ * A member whose session fails is disconnected and left out; the calls
+ * return how many members are still connected (0 means none: stop).
+ * The ap_sender_write/drain/idle calls above are groups of one. */
+
+/* Starts every member on a fresh, common timeline (RTSP FLUSH on each). */
+int ap_group_flush(ap_sender_t *const *ss, size_t n);
+
+/* Adds a newly connected sender to a playing group: it takes the group's
+ * timeline and continues from the next packet. Call between writes, with
+ * joiner not yet in ss. 0 on success. */
+int ap_group_join(ap_sender_t *const *ss, size_t n, ap_sender_t *joiner);
+
+/* Same as the single-sender calls, for the whole group. */
+int ap_group_write(ap_sender_t *const *ss, size_t n, const int16_t *pcm, size_t frames);
+int ap_group_drain(ap_sender_t *const *ss, size_t n);
+int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
+
 #ifdef __cplusplus
 }
 #endif

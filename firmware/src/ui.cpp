@@ -141,6 +141,7 @@ void tile_toggled(lv_event_t *e)
         next.push_back(name);
     }
     settings_set_rooms(next);
+    player_set_rooms(settings_rooms_joined().c_str());
     paint_tile(tile);
     update_room_label();
 }

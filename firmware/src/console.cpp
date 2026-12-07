@@ -1,6 +1,7 @@
 #include "console.h"
 
 #include <cstdarg>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -107,7 +108,7 @@ static void run(int argc, char **argv)
     const char *c = argv[0];
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
-               "rooms:    scan | room [name] | rooms (open the picker on screen)\n"
+               "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
@@ -135,9 +136,20 @@ static void run(int argc, char **argv)
         settings_set_volume(atoi(argv[1]));
     } else if (strcmp(c, "room") == 0) {
         if (argc >= 2) {
-            settings_set_room(argv[1]);
+            // One room, or several separated by commas.
+            std::vector<std::string> rooms;
+            std::string all(argv[1]);
+            for (size_t start = 0; start <= all.size();) {
+                size_t end = std::min(all.find(',', start), all.size());
+                if (end > start) {
+                    rooms.push_back(all.substr(start, end - start));
+                }
+                start = end + 1;
+            }
+            settings_set_rooms(rooms);
+            player_set_rooms(argv[1]);
         }
-        printf("room: %s\n", settings_room().c_str());
+        printf("rooms: %s\n", settings_rooms_joined().c_str());
     } else if (strcmp(c, "tags") == 0) {
         for (const auto &t : settings_tags()) {
             printf("  %-20s %s\n", t.uid.c_str(), t.path.c_str());

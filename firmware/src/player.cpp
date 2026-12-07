@@ -24,13 +24,13 @@ static const char *TAG = "player";
 
 namespace {
 
-enum class Cmd { Play, Stop, Pause, Next, Prev, Volume };
+enum class Cmd { Play, Stop, Pause, Next, Prev, Volume, Rooms };
 
 struct Command {
     Cmd cmd;
     int value;
-    char receiver[64];
-    char path[512]; // percent-encoded album URLs get long
+    char receiver[256]; // room names separated by commas
+    char path[512];     // percent-encoded album URLs get long
 };
 
 // How long an idle session is kept open after playback ends, so the next
@@ -41,9 +41,82 @@ QueueHandle_t s_queue;
 SemaphoreHandle_t s_lock;
 PlayerStatus s_status;
 
-ap_sender_t *s_sender;
-bool s_connected;
-char s_connected_receiver[64];
+// The rooms playing, as one AirPlay group: every member gets the same
+// packets on one shared timeline (airplay_sender's ap_group_* calls).
+constexpr size_t MAX_ROOMS = 6; // each session keeps ~370 KB of resend history
+struct Member {
+    ap_sender_t *s;
+    char name[64];
+};
+Member s_members[MAX_ROOMS];
+size_t s_member_count;
+bool s_connected; // at least one member
+char s_connected_receiver[64]; // for the status line: "OfficePod + 2"
+std::vector<std::string> s_rooms; // the rooms asked for
+
+ap_sender_t *s_group[MAX_ROOMS]; // s_members' senders, for the group calls
+
+// Connections run in background tasks, so a room joining does not hold up
+// the rooms already playing (pairing takes about a second, more when a
+// receiver is slow, and the receivers only buffer 1.5 s).
+struct Pending {
+    char room[64];
+    ap_sender_t *s;
+    bool done;      // set by the connector task under s_lock
+    bool cancelled; // set by the player: destroy the session when done
+};
+std::vector<Pending *> s_pending;
+
+void sync_group()
+{
+    for (size_t i = 0; i < s_member_count; i++) {
+        s_group[i] = s_members[i].s;
+    }
+    s_connected = s_member_count > 0;
+    if (s_member_count == 0) {
+        s_connected_receiver[0] = 0;
+    } else if (s_member_count == 1) {
+        snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%s", s_members[0].name);
+    } else {
+        // Long names are cut: this is only for the status line.
+        snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%.48s + %u",
+                 s_members[0].name, (unsigned)(s_member_count - 1));
+    }
+}
+
+// Drops members whose session failed (the group calls disconnect them).
+void prune_members()
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < s_member_count; i++) {
+        if (ap_sender_connected(s_members[i].s)) {
+            s_members[kept++] = s_members[i];
+        } else {
+            ESP_LOGW(TAG, "lost %s", s_members[i].name);
+            ap_sender_destroy(s_members[i].s);
+        }
+    }
+    s_member_count = kept;
+    sync_group();
+}
+
+std::vector<std::string> split_rooms(const char *list)
+{
+    std::vector<std::string> out;
+    std::string all(list);
+    size_t start = 0;
+    while (start <= all.size()) {
+        size_t end = all.find(',', start);
+        if (end == std::string::npos) {
+            end = all.size();
+        }
+        if (end > start) {
+            out.push_back(all.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    return out;
+}
 std::vector<std::string> s_tracks;
 int s_index;
 audio_file_t *s_file;
@@ -206,48 +279,203 @@ void close_file()
     }
 }
 
+void announce_to(ap_sender_t *s);
+
+void remove_member(size_t i)
+{
+    ESP_LOGI(TAG, "leaving %s", s_members[i].name);
+    ap_sender_destroy(s_members[i].s); // TEARDOWN
+    memmove(&s_members[i], &s_members[i + 1], (s_member_count - i - 1) * sizeof(Member));
+    s_member_count--;
+    sync_group();
+}
+
 void disconnect()
 {
     close_file();
     prefetch_cancel();
-    if (s_connected) {
-        ap_sender_disconnect(s_sender);
-        s_connected = false;
+    for (auto *p : s_pending) {
+        p->cancelled = true; // freed by poll_pending when the connector ends
     }
-    s_connected_receiver[0] = 0;
+    while (s_member_count > 0) {
+        remove_member(s_member_count - 1);
+    }
 }
 
-bool connect_to(const char *receiver)
+// A new session with one room, or nullptr. A remembered address first (no
+// mDNS wait); if that fails, browse again: the receiver may have moved.
+ap_sender_t *connect_room(const char *room)
 {
-    if (s_connected && strcmp(s_connected_receiver, receiver) == 0) {
-        return ap_sender_flush(s_sender) == 0;
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
+    ap_sender_t *s = ap_sender_create(&cfg);
+    if (!s) {
+        return nullptr;
     }
-    disconnect();
-
-    // A remembered address first (no mDNS wait); if that fails, browse
-    // again: the receiver may have a new address.
     Receiver rx;
-    bool ok = false;
-    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
-        if (!receivers_resolve(receiver, &rx, attempt > 0, 3000)) {
-            if (attempt > 0) {
-                ESP_LOGE(TAG, "receiver %s not found", receiver);
-                return false;
-            }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!receivers_resolve(room, &rx, attempt > 0, 3000)) {
             continue;
         }
-        ESP_LOGI(TAG, "connecting to %s (%s:%u)", receiver, rx.ip, rx.port);
-        ok = ap_sender_connect(s_sender, rx.ip, rx.port) == 0;
+        ESP_LOGI(TAG, "connecting to %s (%s:%u)", room, rx.ip, rx.port);
+        if (ap_sender_connect(s, rx.ip, rx.port) == 0) {
+            receivers_remember(rx);
+            ap_sender_set_volume_pct(s, (float)s_volume);
+            return s;
+        }
     }
-    if (!ok) {
-        ESP_LOGE(TAG, "could not connect to %s", receiver);
+    ESP_LOGE(TAG, "could not connect to %s", room);
+    ap_sender_destroy(s);
+    return nullptr;
+}
+
+constexpr size_t MAX_CONNECTING = 3; // each connector has a 12 KB stack
+
+void connector_task(void *arg)
+{
+    auto *p = static_cast<Pending *>(arg);
+    ap_sender_t *s = connect_room(p->room);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    p->s = s;
+    p->done = true;
+    xSemaphoreGive(s_lock);
+    vTaskDelete(nullptr);
+}
+
+size_t connecting_count()
+{
+    size_t n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (auto *p : s_pending) {
+        n += !p->done;
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+bool is_pending(const std::string &room)
+{
+    for (auto *p : s_pending) {
+        if (!p->cancelled && strcasecmp(p->room, room.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_wanted(const char *room)
+{
+    for (const auto &r : s_rooms) {
+        if (strcasecmp(r.c_str(), room) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_member(const std::string &room)
+{
+    for (size_t i = 0; i < s_member_count; i++) {
+        if (strcasecmp(s_members[i].name, room.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Makes the group the rooms in s_rooms: leaves the others and starts
+// background connections to the missing ones (see poll_pending).
+void update_members()
+{
+    for (size_t i = s_member_count; i-- > 0;) {
+        if (!is_wanted(s_members[i].name)) {
+            remove_member(i);
+        }
+    }
+    for (auto *p : s_pending) {
+        if (!is_wanted(p->room)) {
+            p->cancelled = true;
+        }
+    }
+    size_t running = connecting_count();
+    for (const auto &r : s_rooms) {
+        if (is_member(r) || is_pending(r) || s_member_count + s_pending.size() >= MAX_ROOMS ||
+            running >= MAX_CONNECTING) {
+            continue;
+        }
+        auto *p = new Pending();
+        snprintf(p->room, sizeof(p->room), "%s", r.c_str());
+        if (xTaskCreatePinnedToCore(connector_task, "connect", 12 * 1024, p, 5, nullptr, 0) !=
+            pdPASS) {
+            ESP_LOGE(TAG, "no memory to connect to %s", p->room);
+            delete p;
+            continue;
+        }
+        s_pending.push_back(p);
+        running++;
+    }
+}
+
+// Takes in finished connections. While music plays (joining), a new room
+// takes the group's timeline and continues from the next packet; otherwise
+// the caller flushes the whole group once everyone is in.
+void poll_pending(bool joining)
+{
+    bool any_done = false;
+    for (size_t i = 0; i < s_pending.size();) {
+        Pending *p = s_pending[i];
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool done = p->done;
+        xSemaphoreGive(s_lock);
+        if (!done) {
+            i++;
+            continue;
+        }
+        any_done = true;
+        s_pending.erase(s_pending.begin() + (long)i);
+        ap_sender_t *s = p->s;
+        if (s && (p->cancelled || is_member(p->room) || s_member_count >= MAX_ROOMS)) {
+            ap_sender_destroy(s);
+            s = nullptr;
+        }
+        if (s && joining && s_member_count > 0 && ap_group_join(s_group, s_member_count, s) != 0) {
+            ESP_LOGW(TAG, "%s could not join", p->room);
+            ap_sender_destroy(s);
+            s = nullptr;
+        }
+        if (s) {
+            s_members[s_member_count].s = s;
+            snprintf(s_members[s_member_count].name, sizeof(s_members[0].name), "%s", p->room);
+            s_member_count++;
+            sync_group();
+            if (joining) {
+                announce_to(s);
+            }
+            update_status();
+        }
+        delete p;
+    }
+    if (any_done) {
+        update_members(); // start any connections that waited for a slot
+    }
+}
+
+// Connects every room (in parallel), then starts them on one timeline.
+bool connect_to(const char *receivers)
+{
+    s_rooms = split_rooms(receivers);
+    update_members();
+    while (!s_pending.empty()) {
+        if (s_member_count > 0) {
+            ap_group_idle(s_group, s_member_count, 20);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        poll_pending(false);
+    }
+    if (s_member_count == 0) {
         return false;
     }
-    receivers_remember(rx);
-    s_connected = true;
-    snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%s", receiver);
-    ap_sender_set_volume_pct(s_sender, (float)s_volume);
-    return true;
+    return ap_group_flush(s_group, s_member_count) > 0;
 }
 
 // The prefetched decoder for index, waiting for the opener if needed (the
@@ -266,7 +494,7 @@ audio_file_t *take_prefetched(int index)
             break;
         }
         if (s_connected) {
-            ap_sender_idle(s_sender, 20);
+            ap_group_idle(s_group, s_member_count, 20);
         } else {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
@@ -279,16 +507,23 @@ audio_file_t *take_prefetched(int index)
 
 // Now-playing info for the receiver (Control Center, HomePod screens).
 // Failures are only logged: not every receiver takes metadata.
-void announce_track()
+void announce_to(ap_sender_t *s)
 {
-    if (!s_connected || !s_file) {
+    if (!s_file) {
         return;
     }
     PlayerStatus st = player_status();
-    ap_sender_set_metadata(s_sender, st.track, st.artist, st.album);
+    ap_sender_set_metadata(s, st.track, st.artist, st.album);
     uint64_t len = audio_file_length_frames(s_file);
     if (len > 0) {
-        ap_sender_set_progress(s_sender, s_frames_played, len);
+        ap_sender_set_progress(s, s_frames_played, len);
+    }
+}
+
+void announce_track()
+{
+    for (size_t i = 0; i < s_member_count; i++) {
+        announce_to(s_members[i].s);
     }
 }
 
@@ -328,7 +563,8 @@ void finish_playlist()
     close_file();
     prefetch_cancel();
     if (s_connected) {
-        ap_sender_drain(s_sender);
+        ap_group_drain(s_group, s_member_count);
+        prune_members();
     }
     s_tracks.clear();
     s_index = -1;
@@ -366,7 +602,7 @@ void handle(const Command &c)
         prefetch_cancel();
         close_file();
         if (s_connected) {
-            ap_sender_flush(s_sender);
+            ap_group_flush(s_group, s_member_count);
         }
         s_tracks.clear();
         s_index = -1;
@@ -375,7 +611,7 @@ void handle(const Command &c)
         break;
     case Cmd::Pause:
         if (s_status.state == PlayerState::Playing) {
-            ap_sender_flush(s_sender);
+            ap_group_flush(s_group, s_member_count);
             set_state(PlayerState::Paused);
         } else if (s_status.state == PlayerState::Paused) {
             // The flush on pause dropped about a second of buffered audio;
@@ -390,7 +626,7 @@ void handle(const Command &c)
             if (target < 0) {
                 target = 0;
             }
-            ap_sender_flush(s_sender);
+            ap_group_flush(s_group, s_member_count);
             if (!open_track(target)) {
                 finish_playlist();
             }
@@ -398,10 +634,42 @@ void handle(const Command &c)
         break;
     case Cmd::Volume:
         s_volume = std::clamp(c.value, 0, 100);
-        if (s_connected) {
-            ap_sender_set_volume_pct(s_sender, (float)s_volume);
+        for (size_t i = 0; i < s_member_count; i++) {
+            ap_sender_set_volume_pct(s_members[i].s, (float)s_volume);
         }
         break;
+    case Cmd::Rooms: {
+        s_rooms = split_rooms(c.receiver);
+        bool playing = s_file && (s_status.state == PlayerState::Playing ||
+                                  s_status.state == PlayerState::Paused);
+        if (playing) {
+            update_members(); // joins happen in the loop as connections finish
+            if (s_member_count == 0 && s_pending.empty()) {
+                ESP_LOGW(TAG, "no rooms left: stopping");
+                close_file();
+                prefetch_cancel();
+                s_tracks.clear();
+                s_index = -1;
+                set_state(PlayerState::Idle);
+            }
+        } else {
+            // Not playing: drop sessions with rooms no longer wanted; the
+            // others connect at the next play.
+            for (auto *p : s_pending) {
+                if (!is_wanted(p->room)) {
+                    p->cancelled = true;
+                }
+            }
+            for (size_t i = s_member_count; i-- > 0;) {
+                if (std::find_if(s_rooms.begin(), s_rooms.end(), [&](const std::string &r) {
+                        return strcasecmp(r.c_str(), s_members[i].name) == 0;
+                    }) == s_rooms.end()) {
+                    remove_member(i);
+                }
+            }
+        }
+        break;
+    }
     }
     update_status();
 }
@@ -421,6 +689,14 @@ void player_task(void *)
             wait = 0;
         }
         streaming = s_file && s_status.state == PlayerState::Playing;
+        if (!s_pending.empty()) {
+            poll_pending(s_file != nullptr);
+        }
+        if (streaming && s_member_count == 0) {
+            // Every room was swapped for ones still connecting: wait for them.
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
 
         if (streaming) {
             size_t n = audio_file_read(s_file, pcm, AP_SENDER_FRAMES_PER_PACKET);
@@ -430,9 +706,12 @@ void player_task(void *)
                 }
                 continue;
             }
-            if (ap_sender_write(s_sender, pcm, n) != 0) {
-                ESP_LOGE(TAG, "stream to %s failed", s_connected_receiver);
-                s_connected = false;
+            int live = ap_group_write(s_group, s_member_count, pcm, n);
+            if (live < (int)s_member_count) {
+                prune_members();
+            }
+            if (live == 0) {
+                ESP_LOGE(TAG, "stream failed: no rooms left");
                 disconnect();
                 s_tracks.clear();
                 set_state(PlayerState::Error);
@@ -446,7 +725,11 @@ void player_task(void *)
         } else if (s_connected) {
             // Keep the session alive (feedback, timing) while idle or paused,
             // and close it after a while without music.
-            if (ap_sender_idle(s_sender, 20) != 0) {
+            int live = ap_group_idle(s_group, s_member_count, 20);
+            if (live < (int)s_member_count) {
+                prune_members();
+            }
+            if (live == 0) {
                 disconnect();
             } else if (s_status.state == PlayerState::Idle &&
                        esp_timer_get_time() - s_idle_since > IDLE_DISCONNECT_US) {
@@ -478,8 +761,6 @@ void player_start()
     s_status.state = PlayerState::Idle;
     s_status.volume = s_volume;
     s_index = -1;
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
-    s_sender = ap_sender_create(&cfg);
     // Decoding plus AirPlay crypto: give it its own core.
     xTaskCreatePinnedToCore(player_task, "player", 24 * 1024, nullptr, 6, nullptr, 1);
 }
@@ -490,6 +771,14 @@ void player_play(const char *receiver, const char *path)
     c.cmd = Cmd::Play;
     snprintf(c.receiver, sizeof(c.receiver), "%s", receiver);
     snprintf(c.path, sizeof(c.path), "%s", path);
+    send(c);
+}
+
+void player_set_rooms(const char *receivers)
+{
+    Command c = {};
+    c.cmd = Cmd::Rooms;
+    snprintf(c.receiver, sizeof(c.receiver), "%s", receivers);
     send(c);
 }
 

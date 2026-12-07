@@ -121,7 +121,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <ip> [seconds] [volume%%] [file.raw]\n", argv[0]);
+        fprintf(stderr, "usage: %s <ip>[,<ip>...] [seconds] [volume%%] [file]\n"
+                        "  several IPs play in sync; AP_JOIN_AFTER=<s> connects the second one\n"
+                        "  that many seconds into the stream (tests joining a playing group)\n",
+                argv[0]);
         return 2;
     }
     const char *ip = argv[1];
@@ -144,20 +147,36 @@ int main(int argc, char **argv)
     }
 
     ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
-    ap_sender_t *s = ap_sender_create(&cfg);
-    if (!s || ap_sender_connect(s, ip, 7000) != 0) {
-        fprintf(stderr, "connect failed\n");
+    enum { MAX_RX = 8 };
+    ap_sender_t *group[MAX_RX] = {0};
+    char *ips[MAX_RX];
+    size_t n = 0;
+    char *list = strdup(ip);
+    for (char *tok = strtok(list, ","); tok && n < MAX_RX; tok = strtok(NULL, ",")) {
+        ips[n++] = tok;
+    }
+    double join_after = getenv("AP_JOIN_AFTER") ? atof(getenv("AP_JOIN_AFTER")) : -1;
+    size_t start_now = (join_after >= 0 && n > 1) ? 1 : n;
+    for (size_t i = 0; i < start_now; i++) {
+        group[i] = ap_sender_create(&cfg);
+        if (!group[i] || ap_sender_connect(group[i], ips[i], 7000) != 0) {
+            fprintf(stderr, "connect to %s failed\n", ips[i]);
+            return 1;
+        }
+        ap_sender_set_volume_pct(group[i], volume);
+    }
+    if (ap_group_flush(group, start_now) != (int)start_now) {
+        fprintf(stderr, "flush failed\n");
         return 1;
     }
-    ap_sender_set_volume_pct(s, volume);
-    if (af) {
+    for (size_t i = 0; i < start_now && af; i++) {
         const audio_meta_t *m = audio_file_meta(af);
         if (m->title[0] || m->artist[0] || m->album[0]) {
-            int rc = ap_sender_set_metadata(s, m->title, m->artist, m->album);
+            int rc = ap_sender_set_metadata(group[i], m->title, m->artist, m->album);
             fprintf(stderr, "metadata -> %d\n", rc);
         }
         if (audio_file_length_frames(af)) {
-            int rc = ap_sender_set_progress(s, 0, audio_file_length_frames(af));
+            int rc = ap_sender_set_progress(group[i], 0, audio_file_length_frames(af));
             fprintf(stderr, "progress -> %d\n", rc);
         }
     }
@@ -165,15 +184,30 @@ int main(int argc, char **argv)
     int16_t buf[352 * 2];
     long total = (long)(seconds * 44100);
     double phase = 0;
+    size_t members = start_now;
     for (long done = 0; done < total; done += 352) {
+        if (members < n && done >= (long)(join_after * 44100)) {
+            /* Joining connects synchronously here (about a second), which the
+             * playing members ride out on their 1.5 s buffer. */
+            ap_sender_t *j = ap_sender_create(&cfg);
+            if (j && ap_sender_connect(j, ips[members], 7000) == 0) {
+                ap_sender_set_volume_pct(j, volume);
+                int rc = ap_group_join(group, members, j);
+                fprintf(stderr, "%s joined -> %d\n", ips[members], rc);
+                group[members] = j;
+            } else {
+                fprintf(stderr, "join %s failed\n", ips[members]);
+            }
+            members++;
+        }
         if (af) {
-            size_t n = audio_file_read(af, buf, 352);
-            if (n == 0) break;
-            if (n < 352) memset(buf + n * 2, 0, (352 - n) * 4);
+            size_t got = audio_file_read(af, buf, 352);
+            if (got == 0) break;
+            if (got < 352) memset(buf + got * 2, 0, (352 - got) * 4);
         } else if (raw) {
-            size_t n = fread(buf, 4, 352, raw);
-            if (n == 0) break;
-            if (n < 352) memset(buf + n * 2, 0, (352 - n) * 4);
+            size_t got = fread(buf, 4, 352, raw);
+            if (got == 0) break;
+            if (got < 352) memset(buf + got * 2, 0, (352 - got) * 4);
         } else {
             for (int i = 0; i < 352; i++) {
                 int16_t v = (int16_t)(4000 * sin(phase));
@@ -181,15 +215,18 @@ int main(int argc, char **argv)
                 buf[2 * i] = buf[2 * i + 1] = v;
             }
         }
-        if (ap_sender_write(s, buf, 352) != 0) {
+        int live = ap_group_write(group, members, buf, 352);
+        if (live == 0) {
             fprintf(stderr, "stream failed\n");
-            ap_sender_destroy(s);
             return 1;
         }
     }
     if (af) audio_file_close(af);
-    ap_sender_drain(s);
-    ap_sender_destroy(s);
+    int live = ap_group_drain(group, members);
+    fprintf(stderr, "%d of %zu receivers still connected\n", live, members);
+    for (size_t i = 0; i < members; i++) {
+        ap_sender_destroy(group[i]);
+    }
     fprintf(stderr, "done\n");
     return 0;
 }

@@ -639,53 +639,90 @@ static void send_sync(ap_sender_t *s)
     udp_send_to(s->control_fd, s->remote_ip, s->remote_control_port, pkt, sizeof(pkt));
 }
 
-/* Wait until deadline_us servicing sockets and periodic tasks. */
-static int service_until(ap_sender_t *s, int64_t deadline_us)
+/* Periodic work for one member: sync packets and the /feedback keep-alive.
+ * Returns -1 if the session failed. */
+static int periodic(ap_sender_t *s, int64_t now)
+{
+    if (s->remote_control_port && now >= s->next_sync_us) {
+        send_sync(s);
+        s->next_sync_us = now + 1000000;
+    }
+    if (now >= s->next_feedback_us) {
+        s->next_feedback_us = now + 2000000;
+        if (rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL) != 0) {
+            AP_LOGW(TAG, "%s: feedback failed", s->remote_ip);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void drop_member(ap_sender_t *s)
+{
+    AP_LOGW(TAG, "%s: session lost", s->remote_ip);
+    s->connected = false;
+}
+
+static size_t live_members(ap_sender_t *const *ss, size_t n)
+{
+    size_t live = 0;
+    for (size_t i = 0; i < n; i++) {
+        live += ss[i] && ss[i]->connected;
+    }
+    return live;
+}
+
+/* Wait until deadline_us, servicing every member's sockets and periodic
+ * tasks. A member whose session fails is marked disconnected and skipped.
+ * Returns the number of members still connected. */
+static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_us)
 {
     for (;;) {
         int64_t now = ap_now_us();
-
-        if (s->remote_control_port && now >= s->next_sync_us) {
-            send_sync(s);
-            s->next_sync_us = now + 1000000;
-        }
-        if (now >= s->next_feedback_us) {
-            s->next_feedback_us = now + 2000000;
-            if (rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL) != 0) {
-                AP_LOGW(TAG, "feedback failed");
-                return -1;
-            }
-            now = ap_now_us();
-        }
-
         int64_t wait = deadline_us - now;
         if (wait < 0) {
             wait = 0;
         }
-        int64_t until_sync = s->next_sync_us - now;
-        if (s->remote_control_port && until_sync < wait) {
-            wait = until_sync < 0 ? 0 : until_sync;
-        }
-
         fd_set rfds;
         FD_ZERO(&rfds);
         int maxfd = -1;
-#define ADD(fd)                       \
-    if ((fd) >= 0) {                  \
-        FD_SET((fd), &rfds);          \
-        if ((fd) > maxfd) maxfd = (fd); \
-    }
-        ADD(s->timing_fd);
-        ADD(s->control_fd);
-        ADD(s->events.fd);
-        ADD(s->rtsp.fd);
-#undef ADD
+        for (size_t i = 0; i < n; i++) {
+            ap_sender_t *s = ss[i];
+            if (!s || !s->connected) {
+                continue;
+            }
+            if (periodic(s, now) != 0) {
+                drop_member(s);
+                continue;
+            }
+            now = ap_now_us();
+            int64_t until_sync = s->next_sync_us - now;
+            if (s->remote_control_port && until_sync < wait) {
+                wait = until_sync < 0 ? 0 : until_sync;
+            }
+            int fds[4] = {s->timing_fd, s->control_fd, s->events.fd, s->rtsp.fd};
+            for (int k = 0; k < 4; k++) {
+                if (fds[k] >= 0) {
+                    FD_SET(fds[k], &rfds);
+                    if (fds[k] > maxfd) {
+                        maxfd = fds[k];
+                    }
+                }
+            }
+        }
+        if (maxfd < 0) {
+            return 0;
+        }
         struct timeval tv = {(time_t)(wait / 1000000), (int)(wait % 1000000)};
         int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (rc < 0 && errno != EINTR) {
-            return -1;
+            return 0;
         }
-        if (rc > 0) {
+        for (size_t i = 0; rc > 0 && i < n; i++) {
+            ap_sender_t *s = ss[i];
+            if (!s || !s->connected) {
+                continue;
+            }
             if (s->timing_fd >= 0 && FD_ISSET(s->timing_fd, &rfds)) {
                 handle_timing(s);
             }
@@ -699,17 +736,23 @@ static int service_until(ap_sender_t *s, int64_t deadline_us)
                 /* Unsolicited data on the control connection usually means it
                  * was closed by the receiver. */
                 ap_msg_t msg;
-                int r = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0);
-                if (r < 0) {
-                    AP_LOGE(TAG, "receiver closed the connection");
-                    return -1;
+                if (ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0) < 0) {
+                    AP_LOGE(TAG, "%s closed the connection", s->remote_ip);
+                    drop_member(s);
                 }
             }
         }
-        if (ap_now_us() >= deadline_us) {
-            return 0;
+        size_t live = live_members(ss, n);
+        if (live == 0 || ap_now_us() >= deadline_us) {
+            return live;
         }
     }
+}
+
+/* Single-session form: 0, or -1 if the session failed. */
+static int service_until(ap_sender_t *s, int64_t deadline_us)
+{
+    return service_group(&s, 1, deadline_us) == 1 ? 0 : -1;
 }
 
 /* ---------------------------------------------------------------- audio */
@@ -756,14 +799,35 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
     return 0;
 }
 
-/* Send one packet when its time has come (pacing at real time). */
-static int paced_send(ap_sender_t *s, const int16_t *frames)
+static ap_sender_t *leader(ap_sender_t *const *ss, size_t n)
 {
-    if (s->stream_start_us == 0) {
-        s->stream_start_us = ap_now_us();
+    for (size_t i = 0; i < n; i++) {
+        if (ss[i] && ss[i]->connected) {
+            return ss[i];
+        }
     }
-    int64_t due = s->stream_start_us +
-                  (int64_t)(s->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+    return NULL;
+}
+
+/* Send one packet to every member when its time has come (pacing at real
+ * time). Members share one timeline (see ap_group_flush), so the leader's
+ * clock is everyone's. Returns the number of members still connected. */
+static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *frames)
+{
+    ap_sender_t *l = leader(ss, n);
+    if (!l) {
+        return 0;
+    }
+    if (l->stream_start_us == 0) {
+        int64_t now = ap_now_us();
+        for (size_t i = 0; i < n; i++) {
+            if (ss[i] && ss[i]->connected) {
+                ss[i]->stream_start_us = now;
+            }
+        }
+    }
+    int64_t due = l->stream_start_us +
+                  (int64_t)(l->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
     /* Behind schedule (the caller stalled, e.g. opening a track). Up to the
      * receiver's buffer, sending fast catches up without a gap. Beyond it,
      * those packets would arrive too late and be dropped, which loses audio
@@ -775,15 +839,26 @@ static int paced_send(ap_sender_t *s, const int16_t *frames)
         uint64_t skip = (uint64_t)(behind - 200000) * AP_SENDER_SAMPLE_RATE / 1000000;
         skip -= skip % AP_SENDER_FRAMES_PER_PACKET;
         AP_LOGW(TAG, "%lld ms behind: skipping the stream clock ahead", (long long)(behind / 1000));
-        s->frames_sent += skip;
-        s->head_ts += skip;
-        s->next_sync_us = 0; /* announce the new timeline right away */
-        due = s->stream_start_us + (int64_t)(s->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+        for (size_t i = 0; i < n; i++) {
+            ap_sender_t *s = ss[i];
+            if (s && s->connected) {
+                s->frames_sent += skip;
+                s->head_ts += skip;
+                s->next_sync_us = 0; /* announce the new timeline right away */
+            }
+        }
+        due = l->stream_start_us + (int64_t)(l->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
     }
-    if (service_until(s, due) != 0) {
-        return -1;
+    if (service_group(ss, n, due) == 0) {
+        return 0;
     }
-    return send_packet(s, frames);
+    for (size_t i = 0; i < n; i++) {
+        ap_sender_t *s = ss[i];
+        if (s && s->connected && send_packet(s, frames) != 0) {
+            drop_member(s);
+        }
+    }
+    return live_members(ss, n);
 }
 
 /* ---------------------------------------------------------------- API */
@@ -872,20 +947,23 @@ fail:
     return -1;
 }
 
-int ap_sender_flush(ap_sender_t *s)
+/* Restart s on the given timeline (RTSP FLUSH): sample 0 of the new
+ * stream plays at NTP time start_ts on every receiver given the same one.
+ * The next packet sent carries sample `at` (0 for a fresh stream; a group's
+ * current position for a receiver joining it), which the FLUSH announces. */
+static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
 {
     if (!s->connected) {
         return -1;
     }
-    /* Fresh RTP clock (pyatv StreamContext.reset). */
     uint16_t seq;
     ap_random(&seq, sizeof(seq));
     s->rtpseq = seq;
-    s->start_ts = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
-    s->head_ts = s->start_ts;
+    s->start_ts = start_ts;
+    s->head_ts = s->start_ts + (uint32_t)at;
     s->first_packet = true;
     s->first_sync = true;
-    s->frames_sent = 0;
+    s->frames_sent = at;
     s->stream_start_us = 0;
     s->pending_frames = 0;
     s->next_sync_us = 0;
@@ -899,6 +977,44 @@ int ap_sender_flush(ap_sender_t *s)
         s->connected = false;
         return -1;
     }
+    return 0;
+}
+
+int ap_sender_flush(ap_sender_t *s)
+{
+    /* Fresh RTP clock (pyatv StreamContext.reset). */
+    return flush_to(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0);
+}
+
+int ap_group_flush(ap_sender_t *const *ss, size_t n)
+{
+    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    for (size_t i = 0; i < n; i++) {
+        if (ss[i] && ss[i]->connected && flush_to(ss[i], start, 0) != 0) {
+            drop_member(ss[i]);
+        }
+    }
+    return (int)live_members(ss, n);
+}
+
+int ap_group_join(ap_sender_t *const *ss, size_t n, ap_sender_t *joiner)
+{
+    ap_sender_t *l = leader(ss, n);
+    if (!joiner->connected) {
+        return -1;
+    }
+    if (!l || l == joiner) {
+        return 0; /* alone: its own timeline is the group's */
+    }
+    /* Same timeline as the leader, positioned at its current head: the
+     * joiner's first packet carries the same timestamp as everyone's next. */
+    if (flush_to(joiner, l->start_ts, l->head_ts - l->start_ts) != 0) {
+        return -1;
+    }
+    joiner->frames_sent = l->frames_sent;
+    joiner->stream_start_us = l->stream_start_us;
+    joiner->pending_frames = l->pending_frames;
+    memcpy(joiner->pending, l->pending, sizeof(joiner->pending));
     return 0;
 }
 
@@ -974,29 +1090,73 @@ int ap_sender_set_volume_pct(ap_sender_t *s, float pct)
     return ap_sender_set_volume(s, -30.0f + 30.0f * pct / 100.0f);
 }
 
+int ap_group_write(ap_sender_t *const *ss, size_t n, const int16_t *pcm, size_t frames)
+{
+    ap_sender_t *l = leader(ss, n);
+    if (!l) {
+        return 0;
+    }
+    while (frames > 0) {
+        size_t take = AP_SENDER_FRAMES_PER_PACKET - l->pending_frames;
+        if (take > frames) {
+            take = frames;
+        }
+        /* Members stay in lockstep: same pending count, same data. */
+        size_t at = l->pending_frames;
+        for (size_t i = 0; i < n; i++) {
+            ap_sender_t *s = ss[i];
+            if (s && s->connected) {
+                memcpy(s->pending + at * 2, pcm, take * 4);
+                s->pending_frames = at + take;
+            }
+        }
+        pcm += take * 2;
+        frames -= take;
+        if (at + take == AP_SENDER_FRAMES_PER_PACKET) {
+            for (size_t i = 0; i < n; i++) {
+                if (ss[i] && ss[i]->connected) {
+                    ss[i]->pending_frames = 0;
+                }
+            }
+            if (paced_send_group(ss, n, l->pending) == 0) {
+                return 0;
+            }
+            l = leader(ss, n);
+        }
+    }
+    return (int)live_members(ss, n);
+}
+
+int ap_group_drain(ap_sender_t *const *ss, size_t n)
+{
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    ap_sender_t *l = leader(ss, n);
+    if (!l) {
+        return 0;
+    }
+    if (l->pending_frames &&
+        ap_group_write(ss, n, silence, AP_SENDER_FRAMES_PER_PACKET - l->pending_frames) == 0) {
+        return 0;
+    }
+    for (uint32_t sent = 0; sent < LATENCY_FRAMES; sent += AP_SENDER_FRAMES_PER_PACKET) {
+        if (ap_group_write(ss, n, silence, AP_SENDER_FRAMES_PER_PACKET) == 0) {
+            return 0;
+        }
+    }
+    return (int)live_members(ss, n);
+}
+
+int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms)
+{
+    return (int)service_group(ss, n, ap_now_us() + (int64_t)ms * 1000);
+}
+
 int ap_sender_write(ap_sender_t *s, const int16_t *pcm, size_t frames)
 {
     if (!s->connected) {
         return -1;
     }
-    while (frames > 0) {
-        size_t take = AP_SENDER_FRAMES_PER_PACKET - s->pending_frames;
-        if (take > frames) {
-            take = frames;
-        }
-        memcpy(s->pending + s->pending_frames * 2, pcm, take * 4);
-        s->pending_frames += take;
-        pcm += take * 2;
-        frames -= take;
-        if (s->pending_frames == AP_SENDER_FRAMES_PER_PACKET) {
-            s->pending_frames = 0;
-            if (paced_send(s, s->pending) != 0) {
-                s->connected = false;
-                return -1;
-            }
-        }
-    }
-    return 0;
+    return ap_group_write(&s, 1, pcm, frames) == 1 ? 0 : -1;
 }
 
 int ap_sender_drain(ap_sender_t *s)
@@ -1004,19 +1164,7 @@ int ap_sender_drain(ap_sender_t *s)
     if (!s->connected) {
         return -1;
     }
-    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
-    if (s->pending_frames) {
-        size_t rest = AP_SENDER_FRAMES_PER_PACKET - s->pending_frames;
-        if (ap_sender_write(s, silence, rest) != 0) {
-            return -1;
-        }
-    }
-    for (uint32_t sent = 0; sent < LATENCY_FRAMES; sent += AP_SENDER_FRAMES_PER_PACKET) {
-        if (ap_sender_write(s, silence, AP_SENDER_FRAMES_PER_PACKET) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    return ap_group_drain(&s, 1) == 1 ? 0 : -1;
 }
 
 int ap_sender_idle(ap_sender_t *s, int ms)
@@ -1025,6 +1173,16 @@ int ap_sender_idle(ap_sender_t *s, int ms)
         return -1;
     }
     return service_until(s, ap_now_us() + (int64_t)ms * 1000);
+}
+
+int ap_sender_connected(const ap_sender_t *s)
+{
+    return s && s->connected;
+}
+
+const char *ap_sender_remote_ip(const ap_sender_t *s)
+{
+    return s->remote_ip;
 }
 
 void ap_sender_disconnect(ap_sender_t *s)

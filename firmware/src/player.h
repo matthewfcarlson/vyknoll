@@ -1,7 +1,7 @@
 #pragma once
 
-// Playback task: owns the AirPlay session and plays a list of files from
-// storage to one receiver, track after track in a single continuous stream.
+// Playback task: owns the AirPlay sessions and plays a list of files to one
+// or more receivers in sync, track after track in a single continuous stream.
 
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +10,7 @@ enum class PlayerState { Idle, Connecting, Playing, Paused, Error };
 
 struct PlayerStatus {
     PlayerState state;
-    char receiver[64];
+    char receiver[64]; // "OfficePod", or "OfficePod + 2" for a group
     char track[128];  // title tag, or the file name without extension
     char artist[96];
     char album[128];
@@ -24,9 +24,14 @@ struct PlayerStatus {
 void player_start();
 
 // Plays every supported audio file in `path` (a directory, sorted by name) or
-// the single file `path`, on the receiver named `receiver` (mDNS name or IP).
-// Replaces whatever is playing.
-void player_play(const char *receiver, const char *path);
+// the single file `path` on `receivers`: one name (mDNS name or IP) or
+// several separated by commas, which play in sync. Replaces whatever is
+// playing.
+void player_play(const char *receivers, const char *path);
+
+// Changes the rooms (same format). While music plays, new rooms join in
+// sync and removed ones stop; otherwise it applies to the next play.
+void player_set_rooms(const char *receivers);
 void player_stop();
 void player_pause();  // toggles pause/resume
 void player_next();

@@ -114,6 +114,18 @@ std::string settings_room()
 
 void settings_set_room(const char *room) { set_str("room", room); }
 
+std::string settings_rooms_joined()
+{
+    std::string all;
+    for (const auto &r : settings_rooms()) {
+        if (!all.empty()) {
+            all += ',';
+        }
+        all += r;
+    }
+    return all;
+}
+
 int settings_volume()
 {
     nvs_handle_t h;

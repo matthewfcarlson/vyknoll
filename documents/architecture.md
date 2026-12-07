@@ -6,7 +6,7 @@
 
 - A tag tap starts music within about 2 s, and the album plays to the end without gaps or stalls, even when the NAS or Wi-Fi is slow.
 - Albums played before keep working when the NAS is off.
-- One device, one speaker at a time. The ESP32-S3 has about 120 KB of free internal RAM and 5 MB of free PSRAM.
+- One device, one or more speakers at a time (up to 6, playing in sync: see `ap_group_*` in the sender). The ESP32-S3 has about 120 KB of free internal RAM and 5 MB of free PSRAM; each speaker session keeps about 370 KB of resend history in PSRAM.
 - Measured on the board (2026-12-06, SanDisk 32 GB card, `sdtest` console command):
   - The SD card runs at 20 MHz SPI (it does not negotiate more): **0.9 MB/s write, 1.6 MB/s read** once formatted as below.
   - A single read or write can block for up to about **175 ms** (770 ms on the card's original small partition).
