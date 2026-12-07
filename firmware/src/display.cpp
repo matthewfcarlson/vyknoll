@@ -2,7 +2,6 @@
 
 #include "board.h"
 #include "driver/gpio.h"
-#include "driver/ledc.h"
 #include "esp_cache.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -225,9 +224,10 @@ bool touch_init()
     tp.rst_gpio_num = GPIO_NUM_NC; // reset done above
     tp.int_gpio_num = GPIO_NUM_NC;
     tp.driver_data = &gt_cfg;
-    // Makerfabs' kit maps both axes 480 -> 0.
-    tp.flags.mirror_x = 1;
-    tp.flags.mirror_y = 1;
+    // The kit's 480 -> 0 mapping is for its rotated LovyanGFX setup; with this
+    // panel orientation the GT911's coordinates are used as is.
+    tp.flags.mirror_x = 0;
+    tp.flags.mirror_y = 0;
     if (esp_lcd_touch_new_i2c_gt911(io, &tp, &s_touch) != ESP_OK) {
         ESP_LOGW(TAG, "GT911 init failed");
         return false;
@@ -282,30 +282,6 @@ void lvgl_task(void *)
     }
 }
 
-// ---------------------------------------------------------------- backlight
-
-constexpr ledc_mode_t BL_MODE = LEDC_LOW_SPEED_MODE;
-constexpr ledc_channel_t BL_CHANNEL = LEDC_CHANNEL_0;
-
-void backlight_init()
-{
-    ledc_timer_config_t timer = {};
-    timer.speed_mode = BL_MODE;
-    timer.duty_resolution = LEDC_TIMER_8_BIT;
-    timer.timer_num = LEDC_TIMER_0;
-    timer.freq_hz = 20000; // above hearing, like Makerfabs' 50 kHz
-    timer.clk_cfg = LEDC_AUTO_CLK;
-    ledc_timer_config(&timer);
-    ledc_channel_config_t ch = {};
-    ch.gpio_num = BOARD_LCD_BACKLIGHT;
-    ch.speed_mode = BL_MODE;
-    ch.channel = BL_CHANNEL;
-    ch.timer_sel = LEDC_TIMER_0;
-    ch.duty = 0;
-    ch.flags.output_invert = 1; // active low: duty is the "on" fraction
-    ledc_channel_config(&ch);
-}
-
 } // namespace
 
 uint32_t display_vsync_count()
@@ -352,12 +328,6 @@ void display_test_pattern()
     // the next reboot.
 }
 
-void display_set_brightness(int pct)
-{
-    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
-    ledc_set_duty(BL_MODE, BL_CHANNEL, (uint32_t)pct * 255 / 100);
-    ledc_update_duty(BL_MODE, BL_CHANNEL);
-}
 
 void display_lock()
 {
@@ -389,9 +359,6 @@ bool display_start()
     if (!rgb_panel_init()) {
         return false;
     }
-    // Backlight on only once the panel is streaming, to avoid a flash of noise.
-    backlight_init();
-    display_set_brightness(100);
     bool has_touch = touch_init();
 
     lv_init();
@@ -402,6 +369,10 @@ bool display_start()
     esp_lcd_rgb_panel_get_frame_buffer(s_panel, 2, &fb0, &fb1);
     lv_display_set_buffers(disp, fb0, fb1, WIDTH * HEIGHT * 2, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, flush_cb);
+    // The backlight is always on (see board.h), so the first thing LVGL
+    // draws is visible: black, not the default theme's white, until the UI
+    // is built.
+    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
 
     if (has_touch) {
         lv_indev_t *indev = lv_indev_create();

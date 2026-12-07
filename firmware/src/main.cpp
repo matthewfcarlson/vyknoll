@@ -84,12 +84,14 @@ extern "C" void app_main(void)
     bool has_display = display_start();
     storage_mount();
     wifi_start();
-    xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
     receivers_init();
     player_start();
+    // The UI comes up before Wi-Fi has an address, so the screen is never
+    // left on the blank startup screen.
     if (has_display) {
         ui_start();
     }
+    xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
     app_start();
     console_start();
 }

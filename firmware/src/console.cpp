@@ -109,7 +109,7 @@ static void run(int argc, char **argv)
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name] | rooms (open the picker on screen)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
-               "display:  lcd (frames/s) | lcdtest (colour bars) | lcdcmd <hex> | lcdinit | bright <0-100>\n"
+               "display:  lcd (frames/s) | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
@@ -199,8 +199,6 @@ static void run(int argc, char **argv)
     } else if (strcmp(c, "lcdtest") == 0) {
         display_test_pattern();
         printf("colour bars: white red green blue yellow cyan magenta black\n");
-    } else if (strcmp(c, "bright") == 0 && argc >= 2) {
-        display_set_brightness(atoi(argv[1]));
     } else if (strcmp(c, "format") == 0) {
         if (argc < 2 || strcmp(argv[1], "yes") != 0) {
             printf("erases the whole SD card; run 'format yes' to confirm\n");
