@@ -328,12 +328,38 @@ ap_sender_t *connect_room(const char *room)
     return nullptr;
 }
 
-constexpr size_t MAX_CONNECTING = 3; // each connector has a 12 KB stack
+// Each connector's stack is internal RAM (it peaked at about 6 KB used of
+// 12 KB; two decoders plus three 12 KB stacks left only 17 KB free).
+constexpr size_t MAX_CONNECTING = 2;
+constexpr uint32_t CONNECTOR_STACK = 9 * 1024;
+
+// A room that failed to connect is not tried again for a minute.
+struct Failed {
+    std::string room;
+    int64_t until_us;
+};
+std::vector<Failed> s_failed;
+
+bool recently_failed(const std::string &room)
+{
+    int64_t now = esp_timer_get_time();
+    for (auto it = s_failed.begin(); it != s_failed.end();) {
+        if (it->until_us <= now) {
+            it = s_failed.erase(it);
+        } else if (strcasecmp(it->room.c_str(), room.c_str()) == 0) {
+            return true;
+        } else {
+            ++it;
+        }
+    }
+    return false;
+}
 
 void connector_task(void *arg)
 {
     auto *p = static_cast<Pending *>(arg);
     ap_sender_t *s = connect_room(p->room);
+    ESP_LOGD(TAG, "connector stack left: %u bytes", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
     xSemaphoreTake(s_lock, portMAX_DELAY);
     p->s = s;
     p->done = true;
@@ -398,13 +424,13 @@ void update_members()
     }
     size_t running = connecting_count();
     for (const auto &r : s_rooms) {
-        if (is_member(r) || is_pending(r) || s_member_count + s_pending.size() >= MAX_ROOMS ||
-            running >= MAX_CONNECTING) {
+        if (is_member(r) || is_pending(r) || recently_failed(r) ||
+            s_member_count + s_pending.size() >= MAX_ROOMS || running >= MAX_CONNECTING) {
             continue;
         }
         auto *p = new Pending();
         snprintf(p->room, sizeof(p->room), "%s", r.c_str());
-        if (xTaskCreatePinnedToCore(connector_task, "connect", 12 * 1024, p, 5, nullptr, 0) !=
+        if (xTaskCreatePinnedToCore(connector_task, "connect", CONNECTOR_STACK, p, 5, nullptr, 0) !=
             pdPASS) {
             ESP_LOGE(TAG, "no memory to connect to %s", p->room);
             delete p;
@@ -433,6 +459,9 @@ void poll_pending(bool joining)
         any_done = true;
         s_pending.erase(s_pending.begin() + (long)i);
         ap_sender_t *s = p->s;
+        if (!s && !p->cancelled) {
+            s_failed.push_back({p->room, esp_timer_get_time() + 60LL * 1000 * 1000});
+        }
         if (s && (p->cancelled || is_member(p->room) || s_member_count >= MAX_ROOMS)) {
             ap_sender_destroy(s);
             s = nullptr;
@@ -459,13 +488,22 @@ void poll_pending(bool joining)
     }
 }
 
-// Connects every room (in parallel), then starts them on one timeline.
+// Connects the rooms (in parallel) and starts the ones ready on one
+// timeline. Waits a little for the others so they start together, but not
+// for a room that is slow or gone: those join the playing group later.
 bool connect_to(const char *receivers)
 {
     s_rooms = split_rooms(receivers);
+    s_failed.clear(); // an explicit play tries every room again
     update_members();
+    int64_t first_ready = 0;
     while (!s_pending.empty()) {
         if (s_member_count > 0) {
+            if (first_ready == 0) {
+                first_ready = esp_timer_get_time();
+            } else if (esp_timer_get_time() - first_ready > 1500 * 1000) {
+                break;
+            }
             ap_group_idle(s_group, s_member_count, 20);
         } else {
             vTaskDelay(pdMS_TO_TICKS(20));

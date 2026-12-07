@@ -130,7 +130,7 @@ static void known_save()
     if (nvs_open("receivers", NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    Receiver list[24];
+    static Receiver list[24]; // 2.8 KB: not on the refresh task's stack
     for (size_t i = 0; i < s_known_count; i++) {
         list[i] = s_known[i].rx;
     }
@@ -338,13 +338,17 @@ bool receivers_resolve(const char *name_or_ip, Receiver *out, bool fresh, uint32
     if (!fresh && cache_get(name_or_ip, out)) {
         return true;
     }
+    // Several connector tasks can get here at once: one scan buffer, locked.
+    static SemaphoreHandle_t lock = xSemaphoreCreateMutex();
     static Receiver found[24];
+    xSemaphoreTake(lock, portMAX_DELAY);
     size_t n = receivers_scan(found, 24, timeout_ms);
-    if (const Receiver *r = receivers_find(found, n, name_or_ip)) {
+    const Receiver *r = receivers_find(found, n, name_or_ip);
+    if (r) {
         *out = *r;
-        return true;
     }
-    return false;
+    xSemaphoreGive(lock);
+    return r != nullptr;
 }
 
 void receivers_remember(const Receiver &r)

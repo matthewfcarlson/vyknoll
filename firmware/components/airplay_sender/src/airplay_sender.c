@@ -81,6 +81,11 @@ struct ap_sender {
 
     int64_t stream_start_us;
     uint64_t frames_sent;
+    /* Keep-alives are sent without waiting for the answer (one slow reply
+     * would stall every room in a group); answers are read by the service
+     * loop. Too many unanswered means the receiver is gone. */
+    bool send_only;           /* request_() returns once the request is sent */
+    int feedback_unanswered;
     int64_t next_sync_us;
     int64_t next_feedback_us;
 
@@ -242,6 +247,9 @@ static int request_(ap_sender_t *s, const char *method, const char *uri, const c
         AP_LOGE(TAG, "send %s failed", method);
         return -1;
     }
+    if (s->send_only) {
+        return 0;
+    }
 
     int64_t deadline = ap_now_us() + 5000000;
     for (;;) {
@@ -257,8 +265,9 @@ static int request_(ap_sender_t *s, const char *method, const char *uri, const c
             AP_LOGE(TAG, "%s %s: no response (%d)", method, uri, rc);
             return -1;
         }
+        s->feedback_unanswered = 0; /* the receiver is answering */
         if (cseq >= 0 && msg.cseq >= 0 && msg.cseq != cseq) {
-            AP_LOGD(TAG, "skipping response for CSeq %d", msg.cseq);
+            AP_LOGD(TAG, "skipping response for CSeq %d", msg.cseq); /* e.g. a keep-alive's */
             continue;
         }
         AP_LOGD(TAG, "< %s (%u bytes)", msg.start_line, (unsigned)msg.body_len);
@@ -649,7 +658,14 @@ static int periodic(ap_sender_t *s, int64_t now)
     }
     if (now >= s->next_feedback_us) {
         s->next_feedback_us = now + 2000000;
-        if (rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL) != 0) {
+        if (++s->feedback_unanswered > 5) {
+            AP_LOGW(TAG, "%s: no answer to feedback for 10 s", s->remote_ip);
+            return -1;
+        }
+        s->send_only = true;
+        int rc = rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL);
+        s->send_only = false;
+        if (rc != 0) {
             AP_LOGW(TAG, "%s: feedback failed", s->remote_ip);
             return -1;
         }
@@ -733,12 +749,15 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
                 handle_events(s);
             }
             if (s->rtsp.fd >= 0 && FD_ISSET(s->rtsp.fd, &rfds)) {
-                /* Unsolicited data on the control connection usually means it
-                 * was closed by the receiver. */
+                /* Answers to keep-alives, or the receiver closing the
+                 * connection. */
                 ap_msg_t msg;
-                if (ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0) < 0) {
+                int r = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0);
+                if (r < 0) {
                     AP_LOGE(TAG, "%s closed the connection", s->remote_ip);
                     drop_member(s);
+                } else if (r == 0) {
+                    s->feedback_unanswered = 0;
                 }
             }
         }
@@ -906,6 +925,7 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
     snprintf(s->dacp_id, sizeof(s->dacp_id), "%02X%02X%02X%02X%02X%02X%02X%02X", rnd[8], rnd[9],
              rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]);
     s->cseq = 0;
+    s->feedback_unanswered = 0;
 
     if (ap_conn_open(&s->rtsp, ip, port, 3000) != 0) {
         AP_LOGE(TAG, "connect to %s:%u failed", ip, port);
