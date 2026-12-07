@@ -15,6 +15,10 @@ void display_set_brightness(int pct);
 // the framebuffers (LVGL stays locked out until reboot).
 uint32_t display_vsync_count();
 void display_test_pattern();
+// Sends the ST7701 init sequence again (takes the SD card pins: reboot after).
+void display_reinit_panel();
+// Sends one ST7701 command without parameters (e.g. 0x28 display off).
+void display_panel_command(uint8_t cmd);
 
 // Wrap every LVGL call made outside LVGL callbacks with these.
 void display_lock();

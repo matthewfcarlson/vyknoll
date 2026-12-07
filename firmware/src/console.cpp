@@ -186,6 +186,12 @@ static void run(int argc, char **argv)
         uint32_t a = display_vsync_count();
         vTaskDelay(pdMS_TO_TICKS(1000));
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
+    } else if (strcmp(c, "lcdcmd") == 0 && argc >= 2) {
+        display_panel_command((uint8_t)strtol(argv[1], nullptr, 16));
+        printf("sent\n");
+    } else if (strcmp(c, "lcdinit") == 0) {
+        display_reinit_panel();
+        printf("panel init sent\n");
     } else if (strcmp(c, "lcdtest") == 0) {
         display_test_pattern();
         printf("colour bars: white red green blue yellow cyan magenta black\n");

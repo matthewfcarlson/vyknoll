@@ -38,7 +38,6 @@ volatile uint32_t s_vsync_count;
 // moononournation/Arduino_GFX (BSD), the one Makerfabs uses for this panel.
 
 constexpr uint8_t DELAY = 0xFE; // pseudo command: delay in ms
-constexpr uint8_t END = 0xFF;   // never a real command in this sequence
 
 const uint8_t ST7701_INIT[] = {
     // cmd, len, data...
@@ -84,7 +83,6 @@ const uint8_t ST7701_INIT[] = {
     DELAY, 120,
     0x29, 0, // display on
     0x21, 0, // display inversion on (IPS), sent last as Arduino_GFX does
-    END,
 };
 
 // SPI mode 0, like Arduino_GFX's Arduino_SWSPI: clock idles low, the bit is
@@ -101,26 +99,6 @@ void spi9_write(bool data, uint8_t byte)
     }
 }
 
-// Reads a one-byte register (e.g. 0x0A power mode, 0xDA-0xDC ID): the
-// panel drives SDA after the command, changing it on falling edges.
-uint8_t spi9_read(uint8_t cmd)
-{
-    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 0);
-    spi9_write(false, cmd);
-    gpio_set_direction(static_cast<gpio_num_t>(BOARD_LCD_SDA), GPIO_MODE_INPUT);
-    uint8_t v = 0;
-    for (int bit = 7; bit >= 0; bit--) {
-        gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_SCK), 1);
-        esp_rom_delay_us(1);
-        v = (uint8_t)(v << 1 | gpio_get_level(static_cast<gpio_num_t>(BOARD_LCD_SDA)));
-        gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_SCK), 0);
-        esp_rom_delay_us(1);
-    }
-    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 1);
-    gpio_set_direction(static_cast<gpio_num_t>(BOARD_LCD_SDA), GPIO_MODE_OUTPUT);
-    return v;
-}
-
 void st7701_init()
 {
     gpio_config_t io = {};
@@ -129,14 +107,15 @@ void st7701_init()
     gpio_config(&io);
     gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 1);
     gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_SCK), 0);
-    ESP_LOGI(TAG, "ST7701 before init: power mode 0x%02X, ID %02X %02X %02X", spi9_read(0x0A),
-             spi9_read(0xDA), spi9_read(0xDB), spi9_read(0xDC));
 
     // Like Arduino_GFX 1.2.8: CS stays low for the whole batch, released
     // only around the delay.
     gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 0);
+    // Walk the table by length: 0xFF is a real command (page select), so no
+    // byte value can serve as an end marker.
     const uint8_t *p = ST7701_INIT;
-    while (*p != END) {
+    const uint8_t *end = ST7701_INIT + sizeof(ST7701_INIT);
+    while (p + 2 <= end) {
         uint8_t cmd = *p++;
         uint8_t len = *p++;
         if (cmd == DELAY) {
@@ -152,8 +131,6 @@ void st7701_init()
     }
     gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 1);
     // CS stays high so SD card traffic on the shared pins is ignored.
-    // 0x9C = booster on, sleep out, normal mode, display on.
-    ESP_LOGI(TAG, "ST7701 after init: power mode 0x%02X (0x9C expected)", spi9_read(0x0A));
 }
 
 // ---------------------------------------------------------------- RGB panel
@@ -170,8 +147,7 @@ bool rgb_panel_init()
 {
     esp_lcd_rgb_panel_config_t cfg = {};
     cfg.clk_src = LCD_CLK_SRC_DEFAULT;
-    // Timing from the Arduino_GFX 1.2.8 that Makerfabs' examples pin (the
-    // LovyanGFX demo's 14 MHz / 10-8-50 porches left the panel blank).
+    // Timing from the Arduino_GFX 1.2.8 that Makerfabs' examples pin.
     cfg.timings.pclk_hz = 12 * 1000 * 1000;
     cfg.timings.h_res = WIDTH;
     cfg.timings.v_res = HEIGHT;
@@ -185,9 +161,8 @@ bool rgb_panel_init()
     cfg.timings.flags.pclk_active_neg = 0;
     cfg.data_width = 16;
     cfg.bits_per_pixel = 16;
-    // One framebuffer, no bounce buffer: the setup Makerfabs' examples use.
-    cfg.num_fbs = 1;
-    cfg.bounce_buffer_size_px = 0;
+    cfg.num_fbs = 2;
+    cfg.bounce_buffer_size_px = WIDTH * 10;
     cfg.hsync_gpio_num = BOARD_LCD_HSYNC;
     cfg.vsync_gpio_num = BOARD_LCD_VSYNC;
     cfg.de_gpio_num = BOARD_LCD_DE;
@@ -338,14 +313,31 @@ uint32_t display_vsync_count()
     return s_vsync_count;
 }
 
+void display_panel_command(uint8_t cmd)
+{
+    gpio_config_t io = {};
+    io.pin_bit_mask = (1ULL << BOARD_LCD_CS) | (1ULL << BOARD_LCD_SCK) | (1ULL << BOARD_LCD_SDA);
+    io.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&io);
+    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_SCK), 0);
+    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 0);
+    spi9_write(false, cmd);
+    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_CS), 1);
+}
+
+void display_reinit_panel()
+{
+    st7701_init();
+}
+
 void display_test_pattern()
 {
     // Eight vertical colour bars in both framebuffers, bypassing LVGL.
     static const uint16_t BARS[8] = {0xFFFF, 0xF800, 0x07E0, 0x001F,
                                      0xFFE0, 0x07FF, 0xF81F, 0x0000};
     display_lock();
-    void *fbs[1] = {};
-    esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, &fbs[0]);
+    void *fbs[2] = {};
+    esp_lcd_rgb_panel_get_frame_buffer(s_panel, 2, &fbs[0], &fbs[1]);
     for (void *fb : fbs) {
         uint16_t *px = static_cast<uint16_t *>(fb);
         for (int y = 0; y < HEIGHT; y++) {
@@ -382,9 +374,8 @@ bool display_start()
     s_lvgl_lock = xSemaphoreCreateRecursiveMutex();
     s_vsync = xSemaphoreCreateBinary();
 
-    // IO38 resets the touch controller and, it appears, the LCD too: every
-    // Makerfabs example pulses it before the panel init. Pulsing it after
-    // the init (as touch setup did) put the panel back to sleep.
+    // IO38 resets the GT911 only (the panel's reset is tied to EN, so a
+    // reset over native USB leaves the panel as it was).
     gpio_config_t rst = {};
     rst.pin_bit_mask = 1ULL << BOARD_TOUCH_RST;
     rst.mode = GPIO_MODE_OUTPUT;
@@ -408,7 +399,7 @@ bool display_start()
     lv_display_t *disp = lv_display_create(WIDTH, HEIGHT);
     void *fb0 = nullptr;
     void *fb1 = nullptr;
-    esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, &fb0);
+    esp_lcd_rgb_panel_get_frame_buffer(s_panel, 2, &fb0, &fb1);
     lv_display_set_buffers(disp, fb0, fb1, WIDTH * HEIGHT * 2, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, flush_cb);
 
