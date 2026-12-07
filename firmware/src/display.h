@@ -11,6 +11,11 @@ bool display_start();
 // Backlight brightness, 0..100 (0 = off).
 void display_set_brightness(int pct);
 
+// Diagnostics: frames output so far, and colour bars drawn straight into
+// the framebuffers (LVGL stays locked out until reboot).
+uint32_t display_vsync_count();
+void display_test_pattern();
+
 // Wrap every LVGL call made outside LVGL callbacks with these.
 void display_lock();
 void display_unlock();

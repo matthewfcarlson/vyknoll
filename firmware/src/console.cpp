@@ -182,6 +182,13 @@ static void run(int argc, char **argv)
             printf("decoded %.2f s of audio in %.2f s (%.1fx realtime)\n", total / 44100.0,
                    us / 1e6, (total / 44100.0) / (us / 1e6));
         }
+    } else if (strcmp(c, "lcd") == 0) {
+        uint32_t a = display_vsync_count();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
+    } else if (strcmp(c, "lcdtest") == 0) {
+        display_test_pattern();
+        printf("colour bars: white red green blue yellow cyan magenta black\n");
     } else if (strcmp(c, "bright") == 0 && argc >= 2) {
         display_set_brightness(atoi(argv[1]));
     } else if (strcmp(c, "format") == 0) {
