@@ -28,6 +28,7 @@ esp_lcd_touch_handle_t s_touch;
 SemaphoreHandle_t s_lvgl_lock;
 SemaphoreHandle_t s_vsync;
 volatile uint32_t s_vsync_count;
+bool s_touch_log;
 
 // ---------------------------------------------------------------- ST7701 init
 //
@@ -136,8 +137,18 @@ void st7701_init()
 
 IRAM_ATTR bool on_vsync(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *, void *)
 {
-    BaseType_t woken = pdFALSE;
     s_vsync_count++;
+    return false;
+}
+
+// With bounce buffers the driver starts reading a newly drawn framebuffer
+// only when it finishes copying a frame, which is a little before vsync.
+// Waiting for vsync instead let LVGL draw into the buffer still being
+// shown (tearing, uneven flicker).
+IRAM_ATTR bool on_frame_done(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *,
+                             void *)
+{
+    BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(s_vsync, &woken);
     return woken == pdTRUE;
 }
@@ -180,6 +191,7 @@ bool rgb_panel_init()
     }
     esp_lcd_rgb_panel_event_callbacks_t cbs = {};
     cbs.on_vsync = on_vsync;
+    cbs.on_frame_buf_complete = on_frame_done;
     esp_lcd_rgb_panel_register_event_callbacks(s_panel, &cbs, nullptr);
     esp_lcd_panel_reset(s_panel);
     esp_lcd_panel_init(s_panel);
@@ -242,10 +254,11 @@ void flush_cb(lv_display_t *disp, const lv_area_t *, uint8_t *px_map)
 {
     if (lv_display_flush_is_last(disp)) {
         // In direct mode px_map is one of the panel's framebuffers: this
-        // switches to it at the next vsync.
+        // makes it current, and the driver switches to it once the frame
+        // being copied out is done (s_vsync is given by on_frame_done).
         xSemaphoreTake(s_vsync, 0);
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, WIDTH, HEIGHT, px_map);
-        xSemaphoreTake(s_vsync, pdMS_TO_TICKS(40));
+        xSemaphoreTake(s_vsync, pdMS_TO_TICKS(50));
     }
     lv_display_flush_ready(disp);
 }
@@ -255,12 +268,18 @@ void touch_read_cb(lv_indev_t *, lv_indev_data_t *data)
     esp_lcd_touch_point_data_t pt[1];
     uint8_t count = 0;
     esp_lcd_touch_read_data(s_touch);
+    static bool was_pressed;
     if (esp_lcd_touch_get_data(s_touch, pt, &count, 1) == ESP_OK && count > 0) {
         data->point.x = pt[0].x;
         data->point.y = pt[0].y;
         data->state = LV_INDEV_STATE_PRESSED;
+        if (!was_pressed && s_touch_log) {
+            ESP_LOGI(TAG, "touch at %u,%u", pt[0].x, pt[0].y);
+        }
+        was_pressed = true;
     } else {
         data->state = LV_INDEV_STATE_RELEASED;
+        was_pressed = false;
     }
 }
 
@@ -283,6 +302,11 @@ void lvgl_task(void *)
 }
 
 } // namespace
+
+void display_touch_log(bool on)
+{
+    s_touch_log = on;
+}
 
 uint32_t display_vsync_count()
 {

@@ -9,8 +9,12 @@
 
 void settings_init();
 
+// The rooms (AirPlay receiver names) music plays in. Several can be on at
+// once. settings_room() is the first, or "".
+std::vector<std::string> settings_rooms();
+void settings_set_rooms(const std::vector<std::string> &rooms);
 std::string settings_room();
-void settings_set_room(const char *room);
+void settings_set_room(const char *room); // just this one room
 
 int settings_volume();
 void settings_set_volume(int pct);

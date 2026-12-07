@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <strings.h>
+#include <vector>
 
 #include "display.h"
 #include "freertos/FreeRTOS.h"
@@ -11,6 +13,11 @@
 #include "player.h"
 #include "receivers.h"
 #include "settings.h"
+
+extern "C" {
+extern const lv_image_dsc_t icon_homepod, icon_homepod_mini, icon_hub, icon_apple_tv, icon_tv,
+    icon_computer, icon_speaker;
+}
 
 namespace {
 
@@ -61,106 +68,210 @@ void style_screen(lv_obj_t *scr)
 }
 
 // ---------------------------------------------------------------- room picker
+//
+// A 3x3 grid of tiles, one per speaker, each toggled on or off. It shows
+// the receivers module's known list at once and rebuilds when a background
+// scan changes it.
 
-struct ScanResult {
-    Receiver list[24];
-    size_t count;
-};
+constexpr int TILE_W = 142;
+constexpr int TILE_H = 124;
+constexpr int TILE_GAP = 10;
 
-void open_rooms(lv_event_t *);
-
-void room_chosen(lv_event_t *e)
+const lv_image_dsc_t *kind_icon(ReceiverKind kind)
 {
+    switch (kind) {
+    case ReceiverKind::HomePod: return &icon_homepod;
+    case ReceiverKind::HomePodMini: return &icon_homepod_mini;
+    case ReceiverKind::Hub: return &icon_hub;
+    case ReceiverKind::AppleTV: return &icon_apple_tv;
+    case ReceiverKind::Computer: return &icon_computer;
+    default: return &icon_speaker;
+    }
+}
+
+bool room_selected(const std::vector<std::string> &rooms, const char *name)
+{
+    for (const auto &r : rooms) {
+        if (strcasecmp(r.c_str(), name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void update_room_label()
+{
+    auto rooms = settings_rooms();
+    if (rooms.empty()) {
+        lv_label_set_text(s_room_btn_label, LV_SYMBOL_AUDIO "  Choose rooms");
+    } else if (rooms.size() == 1) {
+        lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s", rooms[0].c_str());
+    } else {
+        lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s + %u", rooms[0].c_str(),
+                              (unsigned)(rooms.size() - 1));
+    }
+}
+
+// Colours follow the tile's checked state (children do not inherit it).
+void paint_tile(lv_obj_t *tile)
+{
+    bool on = lv_obj_has_state(tile, LV_STATE_CHECKED);
+    lv_color_t fg = lv_color_hex(on ? BG : TEXT);
+    lv_obj_set_style_bg_color(tile, lv_color_hex(on ? ACCENT : SURFACE), 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(tile); i++) {
+        lv_obj_t *c = lv_obj_get_child(tile, (int32_t)i);
+        lv_obj_set_style_image_recolor(c, fg, 0);
+        lv_obj_set_style_text_color(c, fg, 0);
+    }
+}
+
+void tile_toggled(lv_event_t *e)
+{
+    lv_obj_t *tile = static_cast<lv_obj_t *>(lv_event_get_target(e));
     const char *name = static_cast<const char *>(lv_event_get_user_data(e));
-    settings_set_room(name);
-    lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s", name);
-    lv_screen_load(s_main);
+    auto rooms = settings_rooms();
+    bool on = lv_obj_has_state(tile, LV_STATE_CHECKED);
+    std::vector<std::string> next;
+    for (const auto &r : rooms) {
+        if (strcasecmp(r.c_str(), name) != 0) {
+            next.push_back(r);
+        }
+    }
+    if (on) {
+        next.push_back(name);
+    }
+    settings_set_rooms(next);
+    paint_tile(tile);
+    update_room_label();
 }
 
-void show_scan_results(ScanResult *r)
+void add_tile(lv_obj_t *grid, const Receiver &rx, bool on)
 {
-    DisplayLock lock;
+    lv_obj_t *tile = lv_obj_create(grid);
+    lv_obj_set_size(tile, TILE_W, TILE_H);
+    lv_obj_set_style_radius(tile, 20, 0);
+    lv_obj_set_style_border_width(tile, 0, 0);
+    lv_obj_set_style_pad_all(tile, 8, 0);
+    lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(tile, 4, 0);
+
+    lv_obj_t *icon = lv_image_create(tile);
+    lv_image_set_src(icon, kind_icon(receiver_kind(rx.model)));
+    lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+
+    lv_obj_t *name = lv_label_create(tile);
+    lv_label_set_text(name, rx.name);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
+    // One line, cut with "..." (LONG_DOT needs a fixed height).
+    lv_obj_set_size(name, TILE_W - 16, lv_font_get_line_height(&lv_font_montserrat_20));
+
+    if (!rx.playable) {
+        // Needs a PIN or HomeKit pairing, which Vyknoll does not do.
+        lv_obj_t *note = lv_label_create(tile);
+        lv_label_set_text(note, "Needs pairing");
+        lv_obj_set_style_text_font(note, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_opa(tile, LV_OPA_40, 0);
+        paint_tile(tile);
+        return;
+    }
+    lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(tile, LV_OBJ_FLAG_CHECKABLE);
+    if (on) {
+        lv_obj_add_state(tile, LV_STATE_CHECKED);
+    }
+    char *copy = strdup(rx.name);
+    lv_obj_add_event_cb(tile, tile_toggled, LV_EVENT_VALUE_CHANGED, copy);
+    lv_obj_add_event_cb(
+        tile, [](lv_event_t *e) { free(lv_event_get_user_data(e)); }, LV_EVENT_DELETE, copy);
+    paint_tile(tile);
+}
+
+void fill_grid()
+{
+    static Receiver list[24];
+    size_t n = receivers_known(list, 24);
     lv_obj_clean(s_room_list);
-    std::string current = settings_room();
-    for (size_t i = 0; i < r->count; i++) {
-        if (!r->list[i].playable) {
-            continue;
+    auto rooms = settings_rooms();
+    // Playable speakers first, then the ones that need pairing.
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < n; i++) {
+            if (list[i].playable == (pass == 0)) {
+                add_tile(s_room_list, list[i], room_selected(rooms, list[i].name));
+            }
         }
-        lv_obj_t *b = lv_list_add_button(s_room_list, LV_SYMBOL_AUDIO, r->list[i].name);
-        lv_obj_set_height(b, 64);
-        lv_obj_set_style_text_font(b, &lv_font_montserrat_20, 0);
-        if (current == r->list[i].name) {
-            lv_obj_set_style_text_color(b, lv_color_hex(ACCENT), 0);
-        }
-        // Names live as long as the list: copy them onto the heap with the button.
-        char *name = strdup(r->list[i].name);
-        lv_obj_add_event_cb(b, room_chosen, LV_EVENT_CLICKED, name);
-        lv_obj_add_event_cb(
-            b, [](lv_event_t *ev) { free(lv_event_get_user_data(ev)); }, LV_EVENT_DELETE, name);
     }
-    if (lv_obj_get_child_count(s_room_list) == 0) {
-        lv_obj_t *b = lv_list_add_button(s_room_list, LV_SYMBOL_REFRESH,
-                                         "No speakers found. Tap to search again.");
-        lv_obj_set_height(b, 64);
-        lv_obj_add_event_cb(b, open_rooms, LV_EVENT_CLICKED, nullptr);
+    if (n == 0) {
+        lv_obj_t *l = lv_label_create(s_room_list);
+        lv_label_set_text(l, "Looking for speakers...");
+        lv_obj_set_style_text_color(l, lv_color_hex(MUTED), 0);
     }
-    delete r;
 }
 
-void scan_task(void *)
+void refresh_task(void *)
 {
-    auto *r = new ScanResult();
-    // Right after boot Wi-Fi may not be up yet: try a few times.
+    // An empty list may just mean Wi-Fi is not up yet: try a few times.
     for (int attempt = 0; attempt < 3; attempt++) {
-        r->count = receivers_scan(r->list, 24, 2500);
-        bool any = false;
-        for (size_t i = 0; i < r->count; i++) {
-            any |= r->list[i].playable;
+        Receiver probe;
+        bool changed = receivers_refresh(2500);
+        bool empty = receivers_known(&probe, 1) == 0;
+        if (changed || empty) {
+            DisplayLock lock;
+            if (lv_screen_active() == s_rooms) {
+                fill_grid();
+            }
         }
-        if (any) {
+        if (!empty) {
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    show_scan_results(r);
     vTaskDelete(nullptr);
 }
 
 void open_rooms(lv_event_t *)
 {
-    lv_obj_clean(s_room_list);
-    lv_obj_t *t = lv_list_add_text(s_room_list, "Looking for speakers...");
-    lv_obj_set_style_bg_opa(t, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_text_color(t, lv_color_hex(TEXT), 0);
+    fill_grid();
     lv_screen_load(s_rooms);
-    xTaskCreate(scan_task, "scan", 6 * 1024, nullptr, 3, nullptr);
+    xTaskCreate(refresh_task, "rooms", 6 * 1024, nullptr, 3, nullptr);
 }
 
 void build_rooms()
 {
     s_rooms = lv_obj_create(nullptr);
     style_screen(s_rooms);
+    lv_obj_set_style_pad_all(s_rooms, 16, 0);
+    lv_obj_remove_flag(s_rooms, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *title = lv_label_create(s_rooms);
-    lv_label_set_text(title, "Choose a room");
+    lv_label_set_text(title, "Rooms");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 8);
 
     lv_obj_t *back = lv_button_create(s_rooms);
-    lv_obj_set_size(back, 56, 56);
+    lv_obj_set_size(back, 48, 48);
     lv_obj_set_style_bg_color(back, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
-    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, 0, -8);
+    lv_obj_set_style_shadow_width(back, 0, 0);
+    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, 0, 0);
     lv_obj_t *x = lv_label_create(back);
-    lv_label_set_text(x, LV_SYMBOL_CLOSE);
+    lv_label_set_text(x, LV_SYMBOL_OK);
     lv_obj_center(x);
     lv_obj_add_event_cb(
         back, [](lv_event_t *) { lv_screen_load(s_main); }, LV_EVENT_CLICKED, nullptr);
 
-    s_room_list = lv_list_create(s_rooms);
-    lv_obj_set_size(s_room_list, 432, 360);
+    s_room_list = lv_obj_create(s_rooms);
+    lv_obj_set_size(s_room_list, 3 * TILE_W + 2 * TILE_GAP, 3 * TILE_H + 2 * TILE_GAP);
     lv_obj_align(s_room_list, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(s_room_list, lv_color_hex(BG), 0);
+    lv_obj_set_style_bg_opa(s_room_list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_room_list, 0, 0);
+    lv_obj_set_style_pad_all(s_room_list, 0, 0);
+    lv_obj_set_style_pad_gap(s_room_list, TILE_GAP, 0);
+    lv_obj_set_flex_flow(s_room_list, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_scroll_dir(s_room_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_room_list, LV_SCROLLBAR_MODE_OFF);
 }
 
 // ---------------------------------------------------------------- now playing
@@ -181,9 +292,7 @@ void build_main()
     s_room_btn_label = lv_label_create(room);
     lv_obj_set_style_text_font(s_room_btn_label, &lv_font_montserrat_20, 0);
     lv_obj_center(s_room_btn_label);
-    std::string r = settings_room();
-    lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s",
-                          r.empty() ? "Choose a room" : r.c_str());
+    update_room_label();
     lv_obj_add_event_cb(room, open_rooms, LV_EVENT_CLICKED, nullptr);
 
     // Track info

@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "lwip/inet.h"
 #include "nvs.h"
 #include "mdns.h"
@@ -24,6 +25,16 @@ static constexpr uint64_t LEGACY_PAIRING = 0x200;
 static Receiver s_cache[24];
 static size_t s_cache_count;
 static SemaphoreHandle_t s_cache_lock;
+
+// The known list (room picker): receivers and how many scans in a row
+// missed each. Saved to NVS when its membership or contents change.
+struct Known {
+    Receiver rx;
+    uint8_t misses;
+};
+static Known s_known[24];
+static size_t s_known_count;
+static constexpr uint8_t MAX_MISSES = 3;
 
 static void cache_put(const Receiver &r)
 {
@@ -91,15 +102,144 @@ static void nvs_recall()
     }
 }
 
+ReceiverKind receiver_kind(const char *model)
+{
+    auto starts = [&](const char *p) { return strncmp(model, p, strlen(p)) == 0; };
+    if (starts("AudioAccessory5,")) {
+        return ReceiverKind::HomePodMini;
+    }
+    if (starts("AudioAccessory")) {
+        // 1,x first generation, 6,x second; newer numbers are not known yet.
+        return ReceiverKind::HomePod;
+    }
+    if (starts("HomeAccessory")) {
+        return ReceiverKind::Hub;
+    }
+    if (starts("AppleTV")) {
+        return ReceiverKind::AppleTV;
+    }
+    if (starts("Mac") || starts("iMac") || starts("MacBook")) {
+        return ReceiverKind::Computer;
+    }
+    return ReceiverKind::Speaker;
+}
+
+static void known_save()
+{
+    nvs_handle_t h;
+    if (nvs_open("receivers", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    Receiver list[24];
+    for (size_t i = 0; i < s_known_count; i++) {
+        list[i] = s_known[i].rx;
+    }
+    nvs_set_blob(h, "known", list, s_known_count * sizeof(Receiver));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void known_load()
+{
+    nvs_handle_t h;
+    if (nvs_open("receivers", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    static Receiver list[24];
+    size_t len = sizeof(list);
+    if (nvs_get_blob(h, "known", list, &len) == ESP_OK && len % sizeof(Receiver) == 0) {
+        s_known_count = len / sizeof(Receiver);
+        for (size_t i = 0; i < s_known_count; i++) {
+            list[i].name[sizeof(list[i].name) - 1] = 0;
+            list[i].ip[sizeof(list[i].ip) - 1] = 0;
+            list[i].model[sizeof(list[i].model) - 1] = 0;
+            s_known[i] = {list[i], 0};
+            cache_put(list[i]);
+        }
+    }
+    nvs_close(h);
+}
+
+size_t receivers_known(Receiver *out, size_t max)
+{
+    xSemaphoreTake(s_cache_lock, portMAX_DELAY);
+    size_t n = s_known_count < max ? s_known_count : max;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = s_known[i].rx;
+    }
+    xSemaphoreGive(s_cache_lock);
+    return n;
+}
+
+bool receivers_refresh(uint32_t timeout_ms)
+{
+    static Receiver found[24];
+    static SemaphoreHandle_t scan_lock = xSemaphoreCreateMutex();
+    xSemaphoreTake(scan_lock, portMAX_DELAY);
+    size_t n = receivers_scan(found, 24, timeout_ms);
+    bool changed = false;
+    xSemaphoreTake(s_cache_lock, portMAX_DELAY);
+    if (n > 0) { // an empty scan (no network) says nothing about the speakers
+        for (size_t i = 0; i < s_known_count;) {
+            const Receiver *f = receivers_find(found, n, s_known[i].rx.name);
+            if (f) {
+                if (memcmp(f, &s_known[i].rx, sizeof(Receiver)) != 0) {
+                    s_known[i].rx = *f;
+                    changed = true;
+                }
+                s_known[i].misses = 0;
+            } else if (++s_known[i].misses >= MAX_MISSES) {
+                ESP_LOGI(TAG, "%s is gone", s_known[i].rx.name);
+                memmove(&s_known[i], &s_known[i + 1], (s_known_count - i - 1) * sizeof(Known));
+                s_known_count--;
+                changed = true;
+                continue;
+            }
+            i++;
+        }
+        for (size_t j = 0; j < n; j++) {
+            bool have = false;
+            for (size_t i = 0; i < s_known_count && !have; i++) {
+                have = strcasecmp(s_known[i].rx.name, found[j].name) == 0;
+            }
+            if (!have && s_known_count < sizeof(s_known) / sizeof(s_known[0])) {
+                s_known[s_known_count++] = {found[j], 0};
+                changed = true;
+            }
+        }
+        std::sort(s_known, s_known + s_known_count, [](const Known &a, const Known &b) {
+            return strcasecmp(a.rx.name, b.rx.name) < 0;
+        });
+        if (changed) {
+            known_save();
+        }
+    }
+    xSemaphoreGive(s_cache_lock);
+    xSemaphoreGive(scan_lock);
+    return changed;
+}
+
+static void refresh_task(void *)
+{
+    // First pass soon after boot (once Wi-Fi is up), then every 5 minutes.
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    for (;;) {
+        receivers_refresh(3000);
+        vTaskDelay(pdMS_TO_TICKS(5 * 60 * 1000));
+    }
+}
+
 bool receivers_init()
 {
     s_cache_lock = xSemaphoreCreateMutex();
     nvs_recall();
+    known_load();
     esp_err_t err = mdns_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_init failed: %s", esp_err_to_name(err));
         return false;
     }
+    xTaskCreate(refresh_task, "rx_refresh", 4096, nullptr, 2, nullptr);
     return true;
 }
 

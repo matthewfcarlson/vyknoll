@@ -13,6 +13,11 @@ struct Receiver {
     bool playable;   // pairing not required (transient pairing allowed)
 };
 
+enum class ReceiverKind { HomePod, HomePodMini, Hub, AppleTV, Computer, Speaker };
+
+// Device type from the TXT "model" (AudioAccessory5,1 and so on).
+ReceiverKind receiver_kind(const char *model);
+
 // Starts the mDNS service. Call once after the network is up.
 bool receivers_init();
 
@@ -30,3 +35,12 @@ bool receivers_resolve(const char *name_or_ip, Receiver *out, bool fresh, uint32
 
 // Records a receiver that was connected to successfully (kept across reboots).
 void receivers_remember(const Receiver &r);
+
+// Receivers known from earlier scans, kept in NVS, sorted by name: what the
+// room picker shows straight away. A receiver is dropped only after it was
+// missing from three scans in a row (a single mDNS browse often misses one).
+size_t receivers_known(Receiver *out, size_t max);
+
+// Scans and merges the result into the known list. Returns true if the list
+// changed. Runs by itself every few minutes once receivers_init() is done.
+bool receivers_refresh(uint32_t timeout_ms);

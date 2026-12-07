@@ -109,7 +109,7 @@ static void run(int argc, char **argv)
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name] | rooms (open the picker on screen)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
-               "display:  lcd (frames/s) | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
+               "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
@@ -188,6 +188,8 @@ static void run(int argc, char **argv)
         uint32_t a = display_vsync_count();
         vTaskDelay(pdMS_TO_TICKS(1000));
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
+    } else if (strcmp(c, "touchlog") == 0) {
+        display_touch_log(argc < 2 || strcmp(argv[1], "off") != 0);
     } else if (strcmp(c, "rooms") == 0) {
         ui_open_rooms();
     } else if (strcmp(c, "lcdcmd") == 0 && argc >= 2) {

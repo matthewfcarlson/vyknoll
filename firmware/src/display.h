@@ -13,6 +13,8 @@ bool display_start();
 // Diagnostics: frames output so far, and colour bars drawn straight into
 // the framebuffers (LVGL stays locked out until reboot).
 uint32_t display_vsync_count();
+// Logs where each touch starts (console: touchlog on|off).
+void display_touch_log(bool on);
 void display_test_pattern();
 // Sends the ST7701 init sequence again (takes the SD card pins: reboot after).
 void display_reinit_panel();

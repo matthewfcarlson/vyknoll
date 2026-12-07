@@ -74,7 +74,44 @@ void settings_init()
              (unsigned)s_tags.size());
 }
 
-std::string settings_room() { return get_str("room"); }
+// Stored under "room" as names separated by newlines (one name is the old
+// single-room format).
+std::vector<std::string> settings_rooms()
+{
+    std::vector<std::string> rooms;
+    std::string all = get_str("room");
+    size_t start = 0;
+    while (start < all.size()) {
+        size_t end = all.find('\n', start);
+        if (end == std::string::npos) {
+            end = all.size();
+        }
+        if (end > start) {
+            rooms.push_back(all.substr(start, end - start));
+        }
+        start = end + 1;
+    }
+    return rooms;
+}
+
+void settings_set_rooms(const std::vector<std::string> &rooms)
+{
+    std::string all;
+    for (const auto &r : rooms) {
+        if (!all.empty()) {
+            all += '\n';
+        }
+        all += r;
+    }
+    set_str("room", all.c_str());
+}
+
+std::string settings_room()
+{
+    auto rooms = settings_rooms();
+    return rooms.empty() ? std::string() : rooms[0];
+}
+
 void settings_set_room(const char *room) { set_str("room", room); }
 
 int settings_volume()
