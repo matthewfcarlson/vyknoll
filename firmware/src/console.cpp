@@ -1,3 +1,4 @@
+#include <ctime>
 #include "console.h"
 
 #include <cstdarg>
@@ -119,7 +120,7 @@ static void run(int argc, char **argv)
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
-               "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
+               "other:    ls [path] | heap | date | bench <path|url> | sdtest [MB] | format yes\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -210,6 +211,11 @@ static void run(int argc, char **argv)
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
     } else if (strcmp(c, "touchlog") == 0) {
         display_touch_log(argc < 2 || strcmp(argv[1], "off") != 0);
+    } else if (strcmp(c, "date") == 0) {
+        time_t now = time(nullptr);
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S UTC", gmtime(&now));
+        printf("%s%s\n", buf, now < 1700000000 ? " (not set yet)" : "");
     } else if (strcmp(c, "prefill") == 0) {
         if (argc > 1 && strcmp(argv[1], "now") == 0) {
             prefill_now();

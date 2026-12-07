@@ -13,6 +13,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -74,6 +75,11 @@ static void wifi_start()
     ESP_ERROR_CHECK(esp_wifi_start());
     // Power save adds latency spikes that hurt realtime audio.
     esp_wifi_set_ps(WIFI_PS_NONE);
+
+    // Wall-clock time: the SD cache evicts by file modification time, which
+    // FAT takes from the clock (without this, 1980 plus uptime).
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_netif_sntp_init(&sntp);
 }
 
 extern "C" void app_main(void)

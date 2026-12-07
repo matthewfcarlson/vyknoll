@@ -53,6 +53,7 @@ struct Entry {
     int fails = 0;
     int64_t reader_pos = -1; // the playing track's read position, or -1
     int readers = 0;         // open Readers (they hold the pointer)
+    int waiting = 0;         // players waiting for a head start (download at full speed)
     bool prefill = false;    // queued by cache_prefill (waits while streaming)
 };
 
@@ -311,11 +312,13 @@ bool fetch(Entry *e, uint8_t *wbuf)
         // behind this download.
         if (s_streaming) {
             int64_t reader;
+            bool waited_for;
             {
                 Lock lock;
                 reader = e->reader_pos;
+                waited_for = e->waiting > 0;
             }
-            bool needed = reader >= 0 && have - reader < LEAD_BYTES;
+            bool needed = waited_for || (reader >= 0 && have - reader < LEAD_BYTES);
             if (!needed) {
                 int64_t due = t0 + (have + (int64_t)fill - t0_bytes) * 1000000 / SLOW_BPS;
                 int64_t wait = due - esp_timer_get_time();
@@ -715,6 +718,23 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
     kick();
 
     // Wait for a head start.
+    {
+        Lock lock;
+        if (urgent) {
+            e->waiting++;
+        }
+    }
+    struct Unwait {
+        Entry *e;
+        bool on;
+        ~Unwait()
+        {
+            if (on) {
+                Lock lock;
+                e->waiting--;
+            }
+        }
+    } unwait{e, urgent};
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     for (;;) {
         bool ready, failed;

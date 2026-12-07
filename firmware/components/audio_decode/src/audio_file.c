@@ -124,7 +124,6 @@ static int io_seek_generic(void *u, int offset, int origin)
     audio_file_t *f = u;
     return f->io->seek(f->io_ctx, offset, origin) == 0;
 }
-static drmp3_bool32 io_seek_mp3(void *u, int off, drmp3_seek_origin o) { return io_seek_generic(u, off, (int)o); }
 static drflac_bool32 io_seek_flac(void *u, int off, drflac_seek_origin o) { return io_seek_generic(u, off, (int)o); }
 static drwav_bool32 io_seek_wav(void *u, int off, drwav_seek_origin o) { return io_seek_generic(u, off, (int)o); }
 static int io_tell_generic(void *u, int64_t *pos)
@@ -132,7 +131,6 @@ static int io_tell_generic(void *u, int64_t *pos)
     audio_file_t *f = u;
     return f->io->tell && f->io->tell(f->io_ctx, pos) == 0;
 }
-static drmp3_bool32 io_tell_mp3(void *u, drmp3_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
 static drflac_bool32 io_tell_flac(void *u, drflac_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
 static drwav_bool32 io_tell_wav(void *u, drwav_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
 
@@ -259,7 +257,11 @@ audio_file_t *audio_file_open_io(const audio_io_t *io, void *ctx, const char *na
     int ok = 0;
     switch (f->kind) {
     case KIND_MP3:
-        ok = drmp3_init(&f->d.mp3, io_read, io_seek_mp3, io_tell_mp3, on_meta_mp3, f, &MP3_ALLOC);
+        /* No seek or tell: these sources only read forward, and with a seek
+         * callback dr_mp3 seeks back to the start of a file that has no
+         * ID3v2 tag (which then fails to open). Without one it keeps the
+         * bytes it looked at. */
+        ok = drmp3_init(&f->d.mp3, io_read, NULL, NULL, on_meta_mp3, f, &MP3_ALLOC);
         break;
     case KIND_FLAC:
         f->d.flac = drflac_open_with_metadata(io_read, io_seek_flac, io_tell_flac, on_meta_flac, f, &FLAC_ALLOC);

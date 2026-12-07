@@ -1,5 +1,8 @@
 #include "storage.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
 #include "board.h"
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -54,11 +57,20 @@ bool storage_mount()
     mount.max_files = 8;
     mount.allocation_unit_size = 64 * 1024;
 
-    err = esp_vfs_fat_sdspi_mount(STORAGE_ROOT, &host, &slot, &mount, &s_card);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "SD mount failed: %s", esp_err_to_name(err));
+    // A reset in the middle of a write (flashing while the cache downloads)
+    // can leave the card busy; the first attempt then fails. Try again.
+    for (int attempt = 1;; attempt++) {
+        err = esp_vfs_fat_sdspi_mount(STORAGE_ROOT, &host, &slot, &mount, &s_card);
+        if (err == ESP_OK) {
+            break;
+        }
         s_card = nullptr;
-        return false;
+        if (attempt == 3) {
+            ESP_LOGE(TAG, "SD mount failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        ESP_LOGW(TAG, "SD mount attempt %d failed (%s), retrying", attempt, esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(300));
     }
     ESP_LOGI(TAG, "SD card mounted: %s, %llu MB, %d kHz", s_card->cid.name,
              (unsigned long long)s_card->csd.capacity * s_card->csd.sector_size / (1024 * 1024),
