@@ -1,6 +1,6 @@
 idf_component_register(
     SRCS "main.cpp" "app.cpp" "console.cpp" "display.cpp" "http_stream.cpp" "i2c_bus.cpp" "nfc.cpp"
-         "player.cpp" "plex.cpp" "receivers.cpp" "sd_test.cpp" "settings.cpp" "storage.cpp" "ui.cpp"
+         "cache.cpp" "player.cpp" "plex.cpp" "receivers.cpp" "sd_test.cpp" "settings.cpp" "storage.cpp" "ui.cpp"
          "lv_mem_psram.c" "device_icons.c"
     PRIV_REQUIRES airplay_sender audio_decode esp_wifi esp_netif esp_event esp_timer
                   nvs_flash fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_i2c

@@ -25,6 +25,7 @@
 #include "settings.h"
 #include "ui.h"
 #include "plex.h"
+#include "cache.h"
 #include "receivers.h"
 #include "sd_test.h"
 #include "storage.h"
@@ -112,6 +113,7 @@ static void run(int argc, char **argv)
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
+               "cache:    cache (tracks on the SD card)\n"
                "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
@@ -265,6 +267,8 @@ static void run(int argc, char **argv)
                 }
             }
         }
+    } else if (strcmp(c, "cache") == 0) {
+        cache_print(printf);
     } else if (strcmp(c, "albumsui") == 0) {
         ui_open_albums();
     } else if (strcmp(c, "rooms") == 0) {

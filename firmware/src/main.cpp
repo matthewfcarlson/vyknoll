@@ -21,6 +21,7 @@
 #include "player.h"
 #include "receivers.h"
 #include "settings.h"
+#include "cache.h"
 #include "storage.h"
 #include "ui.h"
 
@@ -66,9 +67,7 @@ static void wifi_start()
     // pings of up to 1.8 s were seen that way.
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    // Let the access points steer us (802.11k/v) as signal changes.
-    cfg.sta.rm_enabled = 1;
-    cfg.sta.btm_enabled = 1;
+    // No 802.11k/v: its off-channel scans stalled audio sends every ~20 s.
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -92,6 +91,7 @@ extern "C" void app_main(void)
     // The display's init bus shares pins with the SD card: display first.
     bool has_display = display_start();
     storage_mount();
+    cache_init();
     wifi_start();
     receivers_init();
     player_start();

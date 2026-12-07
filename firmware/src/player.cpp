@@ -13,6 +13,7 @@
 #include "audio_file.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "cache.h"
 #include "http_stream.h"
 #include "plex.h"
 #include "esp_log.h"
@@ -139,12 +140,30 @@ struct Prefetch {
     bool abandoned = false;
 };
 Prefetch *s_prefetch;
+// Index of the track to open in the background once the current one is
+// near its end (-1: none). Opening it early would hold a 16 KB stack and a
+// second decoder in internal RAM for the whole track; the network stack
+// then runs out of buffers and audio packets fail.
+int s_prefetch_wanted = -1;
+constexpr uint64_t PREFETCH_BEFORE_END = 30 * AP_SENDER_SAMPLE_RATE;
+
+// Opens a track: from the SD cache when there is a card (the only path
+// that keeps up on this Wi-Fi), else straight over HTTP, or a local file.
+audio_file_t *open_source(const char *path, bool urgent)
+{
+    if (is_http_url(path)) {
+        if (cache_ready()) {
+            return cache_open(path, urgent, urgent ? 60000 : 300000);
+        }
+        return http_audio_open(path);
+    }
+    return audio_file_open(path);
+}
 
 void prefetch_task(void *arg)
 {
     auto *p = static_cast<Prefetch *>(arg);
-    const char *path = p->path.c_str();
-    audio_file_t *f = is_http_url(path) ? http_audio_open(path) : audio_file_open(path);
+    audio_file_t *f = open_source(p->path.c_str(), false);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool abandoned = p->abandoned;
     p->file = f;
@@ -190,11 +209,33 @@ void prefetch_start(int index)
     s_prefetch = p;
 }
 
+// Starts opening the next track when the current one has less than
+// PREFETCH_BEFORE_END left (or an unknown length), and, with the cache,
+// once the next track's download has a head start.
+void maybe_prefetch()
+{
+    int next = s_prefetch_wanted;
+    if (next < 0 || s_prefetch || !s_file) {
+        return;
+    }
+    uint64_t len = audio_file_length_frames(s_file);
+    if (len > 0 && s_frames_played + PREFETCH_BEFORE_END < len) {
+        return;
+    }
+    if (next < (int)s_tracks.size() && cache_ready() && is_http_url(s_tracks[next].c_str()) &&
+        !cache_has_head_start(s_tracks[next].c_str())) {
+        return;
+    }
+    s_prefetch_wanted = -1;
+    prefetch_start(next);
+}
+
 void set_state(PlayerState st)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_status.state = st;
     xSemaphoreGive(s_lock);
+    cache_set_streaming(st == PlayerState::Playing);
 }
 
 void update_status()
@@ -604,7 +645,7 @@ bool open_track(int index)
         int64_t t0 = esp_timer_get_time();
         s_file = take_prefetched(index);
         if (!s_file) {
-            s_file = is_http_url(p) ? http_audio_open(p) : audio_file_open(p);
+            s_file = open_source(p, true);
         }
         int64_t open_ms = (esp_timer_get_time() - t0) / 1000;
         if (open_ms > 100) {
@@ -617,7 +658,7 @@ bool open_track(int index)
                      (unsigned)audio_file_source_channels(s_file));
             update_status();
             announce_track();
-            prefetch_start(index + 1);
+            s_prefetch_wanted = index + 1;
             return true;
         }
         ESP_LOGW(TAG, "cannot decode %s, skipping", s_tracks[index].c_str());
@@ -654,6 +695,8 @@ void handle(const Command &c)
             set_state(PlayerState::Error);
             return;
         }
+        // Start downloading while the speakers connect.
+        cache_want(s_tracks, 0);
         set_state(PlayerState::Connecting);
         if (!connect_to(c.receiver)) {
             disconnect();
@@ -795,6 +838,7 @@ void player_task(void *)
             s_frames_played += n;
             if ((s_frames_played % (AP_SENDER_SAMPLE_RATE / 2)) < n) {
                 update_status();
+                maybe_prefetch();
             }
         } else if (s_connected) {
             // Keep the session alive (feedback, timing) while idle or paused,

@@ -1,0 +1,46 @@
+#pragma once
+
+// Track cache on the SD card (see documents/architecture.md).
+//
+// Every track is played from the card: one download task fetches an
+// album's tracks into STORAGE_ROOT/vyknoll/cache in play order, and a
+// reader task per open track feeds the decoder from the file through a
+// PSRAM ring (absorbing card stalls). A track can start once its first
+// START_BYTES are on the card; the download keeps ahead of playback.
+//
+// While audio is streaming the download is slowed down: on the board's
+// Wi-Fi the download and the AirPlay stream share about 1 MB/s of air
+// time, and a full-speed download made two-room playback break up.
+
+#include <string>
+#include <vector>
+
+struct audio_file;
+
+// Creates the cache directory and starts the download task. False if no
+// card (callers then stream over HTTP as before).
+bool cache_init();
+bool cache_ready();
+
+// The tracks of the album being played, in order; `from` is played first.
+// Downloads follow this order (from, from+1, ..., then the earlier ones).
+void cache_want(const std::vector<std::string> &urls, int from);
+
+// A decoder for url, read from the card. Waits (up to timeout_ms) until the
+// track is complete or has a good head start. `urgent`: the player needs
+// it now (move it to the front, interrupting another download); otherwise
+// it is a prefetch and waits its turn. nullptr on failure or timeout.
+audio_file *cache_open(const char *url, bool urgent, int timeout_ms);
+
+// True if url could be opened right away (complete or a head start).
+bool cache_has_head_start(const char *url);
+
+// True while audio is streaming: downloads slow down unless the track
+// being played needs the data.
+void cache_set_streaming(bool streaming);
+
+// Cache key for url (also the file name).
+std::string cache_key(const char *url);
+
+// One line per known track: key, bytes on card, complete. For the console.
+void cache_print(void (*print)(const char *fmt, ...));
