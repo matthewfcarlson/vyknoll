@@ -181,6 +181,19 @@ static void run(int argc, char **argv)
             printf("decoded %.2f s of audio in %.2f s (%.1fx realtime)\n", total / 44100.0,
                    us / 1e6, (total / 44100.0) / (us / 1e6));
         }
+    } else if (strcmp(c, "format") == 0) {
+        if (argc < 2 || strcmp(argv[1], "yes") != 0) {
+            printf("erases the whole SD card; run 'format yes' to confirm\n");
+        } else {
+            printf("formatting...\n");
+            int64_t t0 = esp_timer_get_time();
+            bool ok = storage_format();
+            uint64_t total = 0, free_b = 0;
+            storage_info(&total, &free_b);
+            printf("%s in %lld s: %llu MB, %llu MB free\n", ok ? "formatted" : "FAILED",
+                   (esp_timer_get_time() - t0) / 1000000, (unsigned long long)(total >> 20),
+                   (unsigned long long)(free_b >> 20));
+        }
     } else if (strcmp(c, "sdtest") == 0) {
         sd_test(argc >= 2 ? atoi(argv[1]) : 8, con_printf);
     } else if (strcmp(c, "heap") == 0) {

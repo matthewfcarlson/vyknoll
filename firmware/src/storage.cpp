@@ -52,7 +52,7 @@ bool storage_mount()
     esp_vfs_fat_sdmmc_mount_config_t mount = {};
     mount.format_if_mount_failed = false;
     mount.max_files = 8;
-    mount.allocation_unit_size = 16 * 1024;
+    mount.allocation_unit_size = 64 * 1024;
 
     err = esp_vfs_fat_sdspi_mount(STORAGE_ROOT, &host, &slot, &mount, &s_card);
     if (err != ESP_OK) {
@@ -69,4 +69,26 @@ bool storage_mount()
 bool storage_mounted()
 {
     return s_card != nullptr;
+}
+
+bool storage_format()
+{
+    if (!s_card) {
+        return false;
+    }
+    esp_vfs_fat_mount_config_t cfg = {};
+    cfg.format_if_mount_failed = false;
+    cfg.max_files = 8;
+    cfg.allocation_unit_size = 64 * 1024;
+    esp_err_t err = esp_vfs_fat_sdcard_format_cfg(STORAGE_ROOT, s_card, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "format failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+bool storage_info(uint64_t *total, uint64_t *free_bytes)
+{
+    return s_card && esp_vfs_fat_info(STORAGE_ROOT, total, free_bytes) == ESP_OK;
 }

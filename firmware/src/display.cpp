@@ -299,6 +299,10 @@ bool display_start()
     if (!rgb_panel_init()) {
         return false;
     }
+    // Backlight on only once the panel is streaming, to avoid a flash of noise.
+    gpio_reset_pin(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT));
+    gpio_set_direction(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT), GPIO_MODE_OUTPUT);
+    gpio_set_level(static_cast<gpio_num_t>(BOARD_LCD_BACKLIGHT), 1);
     bool has_touch = touch_init();
 
     lv_init();
