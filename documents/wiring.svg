@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="570" viewBox="0 0 960 570" font-family="Helvetica, Arial, sans-serif">
+  <rect width="960" height="570" fill="#ffffff"/>
+  <text x="480" y="40" text-anchor="middle" font-size="22" font-weight="bold" fill="#222">Vyknoll: PN532 NFC reader wiring (I2C)</text>
+
+  <!-- MaTouch board -->
+  <rect x="40" y="80" width="330" height="445" rx="14" fill="#1f3b2d" stroke="#0f2418" stroke-width="2"/>
+  <rect x="75" y="110" width="260" height="210" rx="6" fill="#0c0c0c"/>
+  <text x="205" y="205" text-anchor="middle" font-size="16" fill="#9fb3a8">4" 480x480 display</text>
+  <text x="205" y="228" text-anchor="middle" font-size="13" fill="#9fb3a8">(front)</text>
+  <text x="205" y="350" text-anchor="middle" font-size="17" font-weight="bold" fill="#ffffff">Makerfabs MaTouch ESP32-S3 4"</text>
+  <text x="205" y="372" text-anchor="middle" font-size="13" fill="#cfe0d6">Mabee / Grove I2C port</text>
+  <text x="205" y="390" text-anchor="middle" font-size="13" fill="#cfe0d6">(the one wired to IO17 / IO18)</text>
+
+  <!-- Board connector -->
+  <rect x="330" y="400" width="70" height="120" rx="4" fill="#f4f4f4" stroke="#555" stroke-width="2"/>
+  <g font-size="13" fill="#ffffff">
+    <text x="300" y="426" text-anchor="end">GND</text>
+    <text x="300" y="451" text-anchor="end">3V3</text>
+    <text x="300" y="476" text-anchor="end">IO17 SDA</text>
+    <text x="300" y="501" text-anchor="end">IO18 SCL</text>
+  </g>
+  <g>
+    <circle cx="365" cy="422" r="7" fill="#222"/>
+    <circle cx="365" cy="447" r="7" fill="#d62828"/>
+    <circle cx="365" cy="472" r="7" fill="#e8e8e8" stroke="#999"/>
+    <circle cx="365" cy="497" r="7" fill="#f2c200"/>
+  </g>
+
+  <!-- Wires -->
+  <g fill="none" stroke-width="5" stroke-linecap="round">
+    <path d="M372 422 C 500 422, 560 222, 640 222" stroke="#222"/>
+    <path d="M372 447 C 510 447, 570 247, 640 247" stroke="#d62828"/>
+    <path d="M372 472 C 520 472, 580 272, 640 272" stroke="#bdbdbd"/>
+    <path d="M372 497 C 530 497, 590 297, 640 297" stroke="#f2c200"/>
+  </g>
+  <g font-size="12" fill="#444">
+    <text x="40" y="545">Grove/Mabee 4-pin cable, colours as on a standard Grove cable. Check the pin labels on the board's silkscreen: cable colours vary.</text>
+  </g>
+
+  <!-- PN532 -->
+  <rect x="640" y="120" width="280" height="300" rx="10" fill="#b3122e" stroke="#6e0a1b" stroke-width="2"/>
+  <text x="780" y="150" text-anchor="middle" font-size="17" font-weight="bold" fill="#fff">PN532 NFC module (V3)</text>
+  <g font-size="13" fill="#fff">
+    <text x="660" y="226">GND</text>
+    <text x="660" y="251">VCC (3.3 V)</text>
+    <text x="660" y="276">SDA</text>
+    <text x="660" y="301">SCL</text>
+  </g>
+  <rect x="790" y="200" width="110" height="80" rx="4" fill="#ffffff" stroke="#333"/>
+  <text x="845" y="218" text-anchor="middle" font-size="12" fill="#222">mode switches</text>
+  <rect x="808" y="228" width="30" height="40" rx="3" fill="#ddd" stroke="#333"/>
+  <rect x="852" y="228" width="30" height="40" rx="3" fill="#ddd" stroke="#333"/>
+  <rect x="811" y="231" width="24" height="16" fill="#1a73e8"/>
+  <rect x="855" y="249" width="24" height="16" fill="#1a73e8"/>
+  <text x="823" y="296" text-anchor="middle" font-size="12" fill="#fff">1: ON</text>
+  <text x="867" y="296" text-anchor="middle" font-size="12" fill="#fff">2: OFF</text>
+  <rect x="700" y="330" width="160" height="70" rx="6" fill="none" stroke="#f6c8d0" stroke-dasharray="6 4"/>
+  <text x="780" y="370" text-anchor="middle" font-size="13" fill="#fff">antenna (tag side)</text>
+
+  <!-- Notes -->
+  <g font-size="13" fill="#333">
+    <text x="640" y="450">• I2C mode: switch 1 ON, switch 2 OFF (I2C address 0x24).</text>
+    <text x="640" y="470">• Power from the board's 3V3, not 5 V.</text>
+    <text x="640" y="490">• Shares the bus with the touch controller (GT911, 0x5D).</text>
+    <text x="640" y="510">• IRQ and RSTO are not needed (the firmware polls).</text>
+  </g>
+</svg>
