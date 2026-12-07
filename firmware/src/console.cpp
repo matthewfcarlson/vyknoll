@@ -22,6 +22,7 @@
 #include "player.h"
 #include "settings.h"
 #include "ui.h"
+#include "plex.h"
 #include "receivers.h"
 #include "sd_test.h"
 #include "storage.h"
@@ -109,6 +110,7 @@ static void run(int argc, char **argv)
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
+               "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | bench <path|url> | sdtest [MB] | format yes\n");
@@ -202,6 +204,12 @@ static void run(int argc, char **argv)
         printf("%lu frames/s\n", (unsigned long)(display_vsync_count() - a));
     } else if (strcmp(c, "touchlog") == 0) {
         display_touch_log(argc < 2 || strcmp(argv[1], "off") != 0);
+    } else if (strcmp(c, "albums") == 0) {
+        for (const auto &a : plex_recent_albums(argc > 1 ? atoi(argv[1]) : 20)) {
+            printf("  %-12s %s - %s\n", plex_ref(a.key).c_str(), a.artist.c_str(), a.title.c_str());
+        }
+    } else if (strcmp(c, "album") == 0 && argc >= 2) {
+        app_play_album(argv[1]); // as if its tag were placed
     } else if (strcmp(c, "rooms") == 0) {
         ui_open_rooms();
     } else if (strcmp(c, "lcdcmd") == 0 && argc >= 2) {

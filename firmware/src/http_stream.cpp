@@ -1,4 +1,5 @@
 #include "http_stream.h"
+#include "plex.h"
 
 #include <algorithm>
 #include <cstring>
@@ -39,41 +40,84 @@ struct Stream {
     bool error;
 };
 
-void download_task(void *arg)
+// Opens url from byte `from` (a Range request when from > 0). Returns the
+// client, or nullptr. *total is set from the first response's length.
+esp_http_client_handle_t open_at(const Stream *s, int64_t from, int64_t *total)
 {
-    Stream *s = static_cast<Stream *>(arg);
     esp_http_client_config_t cfg = {};
     cfg.url = s->url.c_str();
     cfg.timeout_ms = 10000;
     cfg.buffer_size = 4096;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    bool ok = client && esp_http_client_open(client, 0) == ESP_OK;
-    if (ok) {
-        esp_http_client_fetch_headers(client);
-        int status = esp_http_client_get_status_code(client);
-        if (status != 200) {
-            ESP_LOGE(TAG, "%s: HTTP %d", s->url.c_str(), status);
-            ok = false;
-        }
-    } else {
-        ESP_LOGE(TAG, "%s: connect failed", s->url.c_str());
+    if (!client) {
+        return nullptr;
     }
+    if (plex_owns_url(s->url.c_str())) {
+        esp_http_client_set_header(client, "X-Plex-Token", plex_token());
+    }
+    if (from > 0) {
+        char range[48];
+        snprintf(range, sizeof(range), "bytes=%lld-", (long long)from);
+        esp_http_client_set_header(client, "Range", range);
+    }
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+        ESP_LOGE(TAG, "%s: connect failed", s->url.c_str());
+        esp_http_client_cleanup(client);
+        return nullptr;
+    }
+    int64_t len = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status != (from > 0 ? 206 : 200)) {
+        ESP_LOGE(TAG, "%s: HTTP %d%s", s->url.c_str(), status,
+                 from > 0 ? " to a Range request (server cannot resume)" : "");
+        esp_http_client_cleanup(client);
+        return nullptr;
+    }
+    if (from == 0) {
+        *total = len > 0 ? len : -1;
+    }
+    return client;
+}
+
+void download_task(void *arg)
+{
+    Stream *s = static_cast<Stream *>(arg);
     static constexpr size_t CHUNK = 4096;
+    static constexpr int MAX_RESUMES = 5;
     uint8_t *chunk = static_cast<uint8_t *>(malloc(CHUNK));
-    while (ok && chunk && !(xEventGroupGetBits(s->events) & EV_STOP)) {
+    int64_t total = -1;
+    int64_t received = 0;
+    int resumes = 0;
+    esp_http_client_handle_t client = chunk ? open_at(s, 0, &total) : nullptr;
+    bool ok = client != nullptr;
+    while (ok && !(xEventGroupGetBits(s->events) & EV_STOP)) {
         int n = esp_http_client_read(client, reinterpret_cast<char *>(chunk), CHUNK);
-        if (n < 0) {
-            ESP_LOGE(TAG, "%s: read error", s->url.c_str());
+        if (n > 0) {
+            received += n;
+            size_t off = 0;
+            while (off < (size_t)n && !(xEventGroupGetBits(s->events) & EV_STOP)) {
+                off += xStreamBufferSend(s->buf, chunk + off, n - off, pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
+        if (n == 0 && (total < 0 || received >= total)) {
+            break; // complete
+        }
+        // The server dropped the connection mid-file (Plex does, now and
+        // then, while the buffer is full and we read at playback speed):
+        // continue where it stopped.
+        esp_http_client_cleanup(client);
+        client = nullptr;
+        if (total < 0 || ++resumes > MAX_RESUMES) {
+            ESP_LOGE(TAG, "%s: read error at %lld bytes", s->url.c_str(), (long long)received);
             ok = false;
             break;
         }
-        if (n == 0) {
-            break; // EOF
-        }
-        size_t off = 0;
-        while (off < (size_t)n && !(xEventGroupGetBits(s->events) & EV_STOP)) {
-            off += xStreamBufferSend(s->buf, chunk + off, n - off, pdMS_TO_TICKS(100));
-        }
+        ESP_LOGW(TAG, "connection dropped at %lld of %lld bytes, resuming", (long long)received,
+                 (long long)total);
+        vTaskDelay(pdMS_TO_TICKS(200 * resumes));
+        client = open_at(s, received, &total);
+        ok = client != nullptr;
     }
     free(chunk);
     if (!ok) {
@@ -152,6 +196,9 @@ bool http_get_text(const char *url, std::string &out)
     cfg.url = url;
     cfg.timeout_ms = 10000;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client && plex_owns_url(url)) {
+        esp_http_client_set_header(client, "X-Plex-Token", plex_token());
+    }
     if (!client || esp_http_client_open(client, 0) != ESP_OK) {
         if (client) {
             esp_http_client_cleanup(client);

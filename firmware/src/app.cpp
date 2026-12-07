@@ -32,13 +32,20 @@ void app_tag_placed(const char *uid_hex)
         ESP_LOGW(TAG, "tag %s has no album; assign one with: learn <path>", uid_hex);
         return;
     }
+    ESP_LOGI(TAG, "tag %s -> %s", uid_hex, path.c_str());
+    app_play_album(path.c_str());
+}
+
+bool app_play_album(const char *ref)
+{
     std::string room = settings_rooms_joined();
     if (room.empty()) {
         ESP_LOGW(TAG, "no room selected; pick one on screen or with: room <name>[,<name>...]");
-        return;
+        return false;
     }
-    ESP_LOGI(TAG, "tag %s -> %s on %s", uid_hex, path.c_str(), room.c_str());
-    player_play(room.c_str(), path.c_str());
+    ESP_LOGI(TAG, "playing %s on %s", ref, room.c_str());
+    player_play(room.c_str(), ref);
+    return true;
 }
 
 std::string app_last_tag()

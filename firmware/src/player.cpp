@@ -13,6 +13,7 @@
 #include "audio_file.h"
 #include "esp_timer.h"
 #include "http_stream.h"
+#include "plex.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -231,6 +232,9 @@ void update_status()
 std::vector<std::string> collect_tracks(const char *path)
 {
     std::vector<std::string> out;
+    if (is_plex_ref(path)) {
+        return plex_album_tracks(path);
+    }
     if (is_http_url(path)) {
         size_t len = strlen(path);
         const char *ext = strrchr(path, '.');
