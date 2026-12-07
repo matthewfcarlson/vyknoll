@@ -1,4 +1,5 @@
 #include "http_stream.h"
+#include "psram_task.h"
 #include "plex.h"
 
 #include <algorithm>
@@ -131,7 +132,7 @@ void download_task(void *arg)
         esp_http_client_cleanup(client);
     }
     xEventGroupSetBits(s->events, EV_DONE | EV_EXITED);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 size_t io_read(void *ctx, void *out, size_t len)
@@ -275,7 +276,7 @@ audio_file *http_audio_open(const char *url)
         return nullptr;
     }
     s->buf = xStreamBufferCreateStatic(PREFETCH_BYTES, 1, s->storage, &s->buf_struct);
-    if (xTaskCreatePinnedToCore(download_task, "http_dl", 6 * 1024, s, 5, nullptr, 0) != pdPASS) {
+    if (psram_task(download_task, "http_dl", 6 * 1024, s, 5, nullptr, 0) != pdPASS) {
         xEventGroupSetBits(s->events, EV_EXITED);
         io_close(s);
         return nullptr;

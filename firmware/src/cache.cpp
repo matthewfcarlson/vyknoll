@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include "psram_task.h"
 #include "audio_file.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -528,7 +529,7 @@ void reader_task(void *arg)
     }
     heap_caps_free(buf);
     xEventGroupSetBits(r->events, EV_DONE | EV_EXITED);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 size_t io_read(void *ctx, void *out, size_t len)
@@ -642,7 +643,7 @@ bool cache_init()
         return false;
     }
     s_lock = xSemaphoreCreateMutex();
-    if (xTaskCreatePinnedToCore(download_task, "cache_dl", 6 * 1024, nullptr, 4, &s_task, 0) !=
+    if (psram_task(download_task, "cache_dl", 6 * 1024, nullptr, 4, &s_task, 0) !=
         pdPASS) {
         return false;
     }
@@ -754,7 +755,7 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
         return nullptr;
     }
     r->ring = xStreamBufferCreateStatic(RING_BYTES, 1, r->storage, &r->ring_struct);
-    if (xTaskCreatePinnedToCore(reader_task, "cache_rd", 4 * 1024, r, 5, nullptr, 0) != pdPASS) {
+    if (psram_task(reader_task, "cache_rd", 4 * 1024, r, 5, nullptr, 0) != pdPASS) {
         xEventGroupSetBits(r->events, EV_EXITED);
         io_close(r);
         return nullptr;
@@ -770,6 +771,11 @@ bool cache_has_head_start(const char *url)
     Lock lock;
     Entry *e = entry_for(url);
     return e->complete || e->have >= START_BYTES || (e->total > 0 && e->have >= e->total);
+}
+
+bool cache_streaming()
+{
+    return s_streaming;
 }
 
 void cache_set_streaming(bool streaming)

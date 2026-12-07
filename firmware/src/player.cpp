@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <vector>
 
+#include "psram_task.h"
 #include "airplay_sender.h"
 #include "audio_file.h"
 #include "esp_mac.h"
@@ -173,7 +174,7 @@ void prefetch_task(void *arg)
         audio_file_close(f);
         delete p;
     }
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void prefetch_cancel()
@@ -202,7 +203,7 @@ void prefetch_start(int index)
     p->path = s_tracks[index];
     p->index = index;
     // dr_flac/dr_mp3 need a deep stack while parsing headers.
-    if (xTaskCreatePinnedToCore(prefetch_task, "prefetch", 16 * 1024, p, 4, nullptr, 0) != pdPASS) {
+    if (psram_task(prefetch_task, "prefetch", 16 * 1024, p, 4, nullptr, 0) != pdPASS) {
         delete p;
         return;
     }

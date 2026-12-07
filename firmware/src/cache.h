@@ -38,6 +38,7 @@ bool cache_has_head_start(const char *url);
 // True while audio is streaming: downloads slow down unless the track
 // being played needs the data.
 void cache_set_streaming(bool streaming);
+bool cache_streaming();
 
 // Prefill: queues the tracks that are not on the card behind anything
 // already queued. They download only while nothing is streaming, and

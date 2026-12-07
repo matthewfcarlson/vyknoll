@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "psram_task.h"
 #include "esp32s3/rom/tjpgd.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -218,7 +219,7 @@ void art_task(void *)
         }
         heap_caps_free(pixels); // superseded while we worked: go again
     }
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 } // namespace
@@ -237,7 +238,7 @@ void art_request(const char *thumb)
     bool start = !s_task_running;
     s_task_running = true;
     xSemaphoreGive(s_lock);
-    if (start && xTaskCreatePinnedToCore(art_task, "art", 6 * 1024, nullptr, 2, nullptr, 0) != pdPASS) {
+    if (start && psram_task(art_task, "art", 6 * 1024, nullptr, 2, nullptr, 0) != pdPASS) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_task_running = false;
         xSemaphoreGive(s_lock);

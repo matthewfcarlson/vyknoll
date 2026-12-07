@@ -114,7 +114,7 @@ static void run(int argc, char **argv)
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
-               "cache:    cache (tracks on the SD card) | prefill (state)\n"
+               "cache:    cache (tracks on the SD card) | prefill [now] (state; now: start a pass)\n"
                "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
@@ -211,6 +211,9 @@ static void run(int argc, char **argv)
     } else if (strcmp(c, "touchlog") == 0) {
         display_touch_log(argc < 2 || strcmp(argv[1], "off") != 0);
     } else if (strcmp(c, "prefill") == 0) {
+        if (argc > 1 && strcmp(argv[1], "now") == 0) {
+            prefill_now();
+        }
         prefill_print(con_printf);
     } else if (strcmp(c, "plex") == 0 && argc >= 2) {
         plex_set_offline(strcmp(argv[1], "off") == 0);

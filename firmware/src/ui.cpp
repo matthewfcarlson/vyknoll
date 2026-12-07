@@ -6,6 +6,7 @@
 #include <strings.h>
 #include <vector>
 
+#include "psram_task.h"
 #include "display.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -353,7 +354,7 @@ void albums_task(void *)
         }
     }
     delete list;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void open_albums(lv_event_t *)
@@ -361,7 +362,7 @@ void open_albums(lv_event_t *)
     fill_albums();
     lv_screen_load(s_albums);
     if (plex_configured()) {
-        xTaskCreate(albums_task, "albums", 6 * 1024, nullptr, 3, nullptr);
+        psram_task(albums_task, "albums", 6 * 1024, nullptr, 3, nullptr, tskNO_AFFINITY);
     }
 }
 

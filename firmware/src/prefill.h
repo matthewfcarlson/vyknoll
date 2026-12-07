@@ -8,5 +8,8 @@
 
 void prefill_start();
 
+// Starts a pass now instead of at the next hourly one.
+void prefill_now();
+
 // One line of state, for the console.
 void prefill_print(void (*print)(const char *fmt, ...));
