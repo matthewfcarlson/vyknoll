@@ -12,7 +12,10 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "app.h"
+#include "nfc.h"
 #include "player.h"
+#include "settings.h"
 #include "receivers.h"
 #include "storage.h"
 
@@ -97,8 +100,10 @@ static void run(int argc, char **argv)
 {
     const char *c = argv[0];
     if (strcmp(c, "help") == 0) {
-        printf("commands: scan | ls [path] | play <receiver> <path> | stop | pause | next | prev |"
-               " vol <0-100> | status | heap\n");
+        printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
+               "rooms:    scan | room [name]\n"
+               "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
+               "other:    ls [path] | heap\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -120,6 +125,31 @@ static void run(int argc, char **argv)
         player_prev();
     } else if (strcmp(c, "vol") == 0 && argc >= 2) {
         player_set_volume(atoi(argv[1]));
+        settings_set_volume(atoi(argv[1]));
+    } else if (strcmp(c, "room") == 0) {
+        if (argc >= 2) {
+            settings_set_room(argv[1]);
+        }
+        printf("room: %s\n", settings_room().c_str());
+    } else if (strcmp(c, "tags") == 0) {
+        for (const auto &t : settings_tags()) {
+            printf("  %-20s %s\n", t.uid.c_str(), t.path.c_str());
+        }
+        std::string last = app_last_tag();
+        printf("last tag: %s  (reader %s)\n", last.empty() ? "none" : last.c_str(),
+               nfc_present() ? "present" : "not found");
+    } else if (strcmp(c, "learn") == 0 && argc >= 2) {
+        std::string last = app_last_tag();
+        if (last.empty()) {
+            printf("place a tag on the reader first\n");
+        } else {
+            settings_tag_set(last.c_str(), argv[1]);
+            printf("%s -> %s\n", last.c_str(), argv[1]);
+        }
+    } else if (strcmp(c, "forget") == 0 && argc >= 2) {
+        printf(settings_tag_remove(argv[1]) ? "removed\n" : "no such tag\n");
+    } else if (strcmp(c, "tap") == 0 && argc >= 2) {
+        app_tag_placed(argv[1]);
     } else if (strcmp(c, "status") == 0) {
         PlayerStatus st = player_status();
         printf("state=%s receiver=%s track=%d/%d \"%s\" pos=%lu.%lus vol=%d\n",

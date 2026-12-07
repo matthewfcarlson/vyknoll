@@ -1,0 +1,27 @@
+#pragma once
+
+// Persistent settings in NVS: the current room (AirPlay receiver name), the
+// volume, and the table mapping NFC tag UIDs to albums (file or directory).
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+void settings_init();
+
+std::string settings_room();
+void settings_set_room(const char *room);
+
+int settings_volume();
+void settings_set_volume(int pct);
+
+struct TagEntry {
+    std::string uid;  // uppercase hex
+    std::string path; // directory or file under /sdcard (or anything player_play accepts)
+};
+
+// Returns the path for a tag UID, or an empty string.
+std::string settings_tag_lookup(const char *uid);
+void settings_tag_set(const char *uid, const char *path);
+bool settings_tag_remove(const char *uid);
+std::vector<TagEntry> settings_tags();

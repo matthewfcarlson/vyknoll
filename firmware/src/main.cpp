@@ -1,10 +1,12 @@
 // Vyknoll: NFC-triggered AirPlay player.
-// Current state: joins Wi-Fi, mounts the SD card, starts the player and a
-// development console on the native USB port (see console.cpp).
+// Joins Wi-Fi, mounts the SD card, starts the player, the NFC reader (a placed
+// tag plays its album in the current room) and a development console on the
+// native USB port (see console.cpp).
 // Wi-Fi credentials are set with `pio run -t menuconfig` -> Vyknoll.
 
 #include <cstring>
 
+#include "app.h"
 #include "console.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
@@ -17,6 +19,7 @@
 #include "nvs_flash.h"
 #include "player.h"
 #include "receivers.h"
+#include "settings.h"
 #include "storage.h"
 
 static const char *TAG = "vyknoll";
@@ -74,10 +77,12 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    settings_init();
     storage_mount();
     wifi_start();
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
     receivers_init();
     player_start();
+    app_start();
     console_start();
 }
