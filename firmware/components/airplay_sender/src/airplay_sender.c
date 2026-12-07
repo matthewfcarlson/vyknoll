@@ -169,9 +169,28 @@ typedef struct {
 
 /* Send a request on the main connection and wait for its response.
  * extra_headers: zero or more "Name: value\r\n" lines. */
+static int request_(ap_sender_t *s, const char *method, const char *uri, const char *protocol,
+                    const char *user_agent, const char *extra_headers, const char *content_type,
+                    const uint8_t *body, size_t body_len, rtsp_resp_t *resp);
+
+/* Times every request: a slow answer stalls the audio. */
 static int request(ap_sender_t *s, const char *method, const char *uri, const char *protocol,
                    const char *user_agent, const char *extra_headers, const char *content_type,
                    const uint8_t *body, size_t body_len, rtsp_resp_t *resp)
+{
+    int64_t t0 = ap_now_us();
+    int rc = request_(s, method, uri, protocol, user_agent, extra_headers, content_type, body,
+                      body_len, resp);
+    int64_t ms = (ap_now_us() - t0) / 1000;
+    if (ms > 200) {
+        AP_LOGW(TAG, "%s %s took %lld ms", method, uri, (long long)ms);
+    }
+    return rc;
+}
+
+static int request_(ap_sender_t *s, const char *method, const char *uri, const char *protocol,
+                    const char *user_agent, const char *extra_headers, const char *content_type,
+                    const uint8_t *body, size_t body_len, rtsp_resp_t *resp)
 {
     char head[1024];
     int n;
@@ -745,6 +764,22 @@ static int paced_send(ap_sender_t *s, const int16_t *frames)
     }
     int64_t due = s->stream_start_us +
                   (int64_t)(s->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+    /* Behind schedule (the caller stalled, e.g. opening a track). Up to the
+     * receiver's buffer, sending fast catches up without a gap. Beyond it,
+     * those packets would arrive too late and be dropped, which loses audio
+     * instead of pausing it: skip the RTP clock ahead so playback resumes
+     * where it stopped, after a gap. */
+    int64_t behind = ap_now_us() - due;
+    const int64_t max_behind = (int64_t)LATENCY_FRAMES * 1000000 / AP_SENDER_SAMPLE_RATE - 300000;
+    if (behind > max_behind) {
+        uint64_t skip = (uint64_t)(behind - 200000) * AP_SENDER_SAMPLE_RATE / 1000000;
+        skip -= skip % AP_SENDER_FRAMES_PER_PACKET;
+        AP_LOGW(TAG, "%lld ms behind: skipping the stream clock ahead", (long long)(behind / 1000));
+        s->frames_sent += skip;
+        s->head_ts += skip;
+        s->next_sync_us = 0; /* announce the new timeline right away */
+        due = s->stream_start_us + (int64_t)(s->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+    }
     if (service_until(s, due) != 0) {
         return -1;
     }

@@ -91,11 +91,13 @@ size_t io_read(void *ctx, void *out, size_t len)
     Stream *s = static_cast<Stream *>(ctx);
     size_t got = 0;
     while (got < len) {
+        // Once the download has finished, never wait: decoders keep asking
+        // for more near the end, and each wait would stall playback.
+        bool done = xEventGroupGetBits(s->events) & EV_DONE;
         size_t n = xStreamBufferReceive(s->buf, static_cast<uint8_t *>(out) + got, len - got,
-                                        pdMS_TO_TICKS(100));
+                                        done ? 0 : pdMS_TO_TICKS(100));
         got += n;
-        if (n == 0 && (xEventGroupGetBits(s->events) & EV_DONE) &&
-            xStreamBufferBytesAvailable(s->buf) == 0) {
+        if (n == 0 && done) {
             break;
         }
     }

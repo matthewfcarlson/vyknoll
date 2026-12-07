@@ -30,7 +30,7 @@ struct Command {
     Cmd cmd;
     int value;
     char receiver[64];
-    char path[160];
+    char path[512]; // percent-encoded album URLs get long
 };
 
 // How long an idle session is kept open after playback ends, so the next
@@ -50,6 +50,69 @@ audio_file_t *s_file;
 uint64_t s_frames_played;
 int64_t s_idle_since;
 int s_volume = 30;
+
+// The next track is opened in the background while the current one plays:
+// an HTTP open can take seconds (cover art in the tags), and the AirPlay
+// stream must keep flowing meanwhile. Shared between the player task and a
+// one-shot opener task; the opener frees it if the player gave up on it.
+struct Prefetch {
+    std::string path;
+    int index;
+    audio_file_t *file = nullptr;
+    bool done = false;
+    bool abandoned = false;
+};
+Prefetch *s_prefetch;
+
+void prefetch_task(void *arg)
+{
+    auto *p = static_cast<Prefetch *>(arg);
+    const char *path = p->path.c_str();
+    audio_file_t *f = is_http_url(path) ? http_audio_open(path) : audio_file_open(path);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool abandoned = p->abandoned;
+    p->file = f;
+    p->done = true;
+    xSemaphoreGive(s_lock);
+    if (abandoned) {
+        audio_file_close(f);
+        delete p;
+    }
+    vTaskDelete(nullptr);
+}
+
+void prefetch_cancel()
+{
+    if (!s_prefetch) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool done = s_prefetch->done;
+    s_prefetch->abandoned = true;
+    xSemaphoreGive(s_lock);
+    if (done) {
+        audio_file_close(s_prefetch->file);
+        delete s_prefetch;
+    }
+    s_prefetch = nullptr;
+}
+
+void prefetch_start(int index)
+{
+    prefetch_cancel();
+    if (index < 0 || index >= (int)s_tracks.size()) {
+        return;
+    }
+    auto *p = new Prefetch();
+    p->path = s_tracks[index];
+    p->index = index;
+    // dr_flac/dr_mp3 need a deep stack while parsing headers.
+    if (xTaskCreatePinnedToCore(prefetch_task, "prefetch", 16 * 1024, p, 4, nullptr, 0) != pdPASS) {
+        delete p;
+        return;
+    }
+    s_prefetch = p;
+}
 
 void set_state(PlayerState st)
 {
@@ -146,6 +209,7 @@ void close_file()
 void disconnect()
 {
     close_file();
+    prefetch_cancel();
     if (s_connected) {
         ap_sender_disconnect(s_sender);
         s_connected = false;
@@ -186,6 +250,33 @@ bool connect_to(const char *receiver)
     return true;
 }
 
+// The prefetched decoder for index, waiting for the opener if needed (the
+// receiver's sockets are serviced meanwhile). nullptr if there is none.
+audio_file_t *take_prefetched(int index)
+{
+    if (!s_prefetch || s_prefetch->index != index) {
+        prefetch_cancel();
+        return nullptr;
+    }
+    for (;;) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool done = s_prefetch->done;
+        xSemaphoreGive(s_lock);
+        if (done) {
+            break;
+        }
+        if (s_connected) {
+            ap_sender_idle(s_sender, 20);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    audio_file_t *f = s_prefetch->file;
+    delete s_prefetch;
+    s_prefetch = nullptr;
+    return f;
+}
+
 // Now-playing info for the receiver (Control Center, HomePod screens).
 // Failures are only logged: not every receiver takes metadata.
 void announce_track()
@@ -207,7 +298,15 @@ bool open_track(int index)
     s_frames_played = 0;
     while (index >= 0 && index < (int)s_tracks.size()) {
         const char *p = s_tracks[index].c_str();
-        s_file = is_http_url(p) ? http_audio_open(p) : audio_file_open(p);
+        int64_t t0 = esp_timer_get_time();
+        s_file = take_prefetched(index);
+        if (!s_file) {
+            s_file = is_http_url(p) ? http_audio_open(p) : audio_file_open(p);
+        }
+        int64_t open_ms = (esp_timer_get_time() - t0) / 1000;
+        if (open_ms > 100) {
+            ESP_LOGW(TAG, "track open took %lld ms", open_ms);
+        }
         if (s_file) {
             s_index = index;
             ESP_LOGI(TAG, "track %d/%d: %s (%u Hz, %u ch)", index + 1, (int)s_tracks.size(),
@@ -215,6 +314,7 @@ bool open_track(int index)
                      (unsigned)audio_file_source_channels(s_file));
             update_status();
             announce_track();
+            prefetch_start(index + 1);
             return true;
         }
         ESP_LOGW(TAG, "cannot decode %s, skipping", s_tracks[index].c_str());
@@ -226,6 +326,7 @@ bool open_track(int index)
 void finish_playlist()
 {
     close_file();
+    prefetch_cancel();
     if (s_connected) {
         ap_sender_drain(s_sender);
     }
@@ -240,6 +341,8 @@ void handle(const Command &c)
 {
     switch (c.cmd) {
     case Cmd::Play: {
+        prefetch_cancel();
+        close_file();
         s_tracks = collect_tracks(c.path);
         if (s_tracks.empty()) {
             ESP_LOGE(TAG, "nothing playable in %s", c.path);
@@ -260,8 +363,9 @@ void handle(const Command &c)
         break;
     }
     case Cmd::Stop:
+        prefetch_cancel();
+        close_file();
         if (s_connected) {
-            close_file();
             ap_sender_flush(s_sender);
         }
         s_tracks.clear();

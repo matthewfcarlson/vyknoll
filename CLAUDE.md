@@ -17,8 +17,9 @@ Code layout:
 - `firmware/src/` (the app):
   - `main.cpp`: NVS, settings, display, SD, Wi-Fi, then the modules below. Wi-Fi is set with `pio run -t menuconfig` (Vyknoll menu) and ends up in the gitignored `sdkconfig.matouch-s3-4in`. Nothing plays at boot.
   - `receivers`: mDNS browse for `_airplay._tcp`; marks speakers that need pairing (flags/sf bits 0x8, 0x200, or act=2) as not playable.
-  - `player`: task on core 1. Plays a directory, file, album URL or track URL to a receiver as one continuous stream (skip/pause flush the receiver). Sends now-playing text and progress to the receiver (`ap_sender_set_metadata`/`_progress`; HomePods answer 200).
-  - `http_stream`: a download task fills a 256 KB PSRAM buffer ahead of the decoder. Albums are a directory listing (nginx autoindex, `python3 -m http.server`) or an .m3u playlist.
+  - `player`: task on core 1. Plays a directory, file, album URL or track URL to a receiver as one continuous stream (skip/pause flush the receiver). Sends now-playing text and progress to the receiver (`ap_sender_set_metadata`/`_progress`; HomePods answer 200). The next track is opened by a background task while the current one plays (an HTTP open with large cover art takes seconds); internal RAM bottoms out around 47 KB free with two decoders open.
+  - Sender pacing: if the caller stalls for less than the receiver's 1.5 s buffer, `ap_sender_write` catches up by sending fast; beyond that it moves the RTP clock ahead (a gap rather than lost audio).
+  - `http_stream`: a download task fills a 256 KB PSRAM buffer ahead of the decoder (about 1 MB/s with the larger TCP window in `sdkconfig.defaults`; the 5.7 KB default gave 400 KB/s). Albums are a directory listing (nginx autoindex, `python3 -m http.server`) or an .m3u playlist.
   - `storage`: SD card over SPI at `/sdcard` (shares SCK/MOSI with the LCD init bus).
   - `nfc` (PN532 over I2C, address 0x24), `settings` (NVS: room, volume, tag table), `app` (tag placed: look up album, play in the saved room).
   - `display` (ST7701 3-wire init, RGB panel, LVGL 9 direct mode, GT911 touch; LVGL allocates from PSRAM) and `ui` (now playing, room picker).
