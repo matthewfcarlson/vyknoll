@@ -97,6 +97,9 @@ int ap_group_join(ap_sender_t *const *ss, size_t n, ap_sender_t *joiner);
 /* Same as the single-sender calls, for the whole group. */
 int ap_group_write(ap_sender_t *const *ss, size_t n, const int16_t *pcm, size_t frames);
 int ap_group_drain(ap_sender_t *const *ss, size_t n);
+/* How many times the stream clock was skipped ahead because the caller fell
+ * more than the receiver's buffer behind (each one is an audible gap). */
+unsigned ap_sender_clock_skips(void);
 int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
 
 #ifdef __cplusplus

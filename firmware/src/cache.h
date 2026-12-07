@@ -49,6 +49,11 @@ bool cache_idle();
 // True while less than LOW_WATER (80%) of the card is in use.
 bool cache_room_for_prefill();
 
+// For the player's stats line: the lowest fill of the playing track's read
+// ring (KB, -1 if no reads) and the longest a read waited for data since the
+// last call. Resets both.
+void cache_take_read_stats(int *ring_min_kb, int *wait_max_ms);
+
 // Cache key for url (also the file name).
 std::string cache_key(const char *url);
 

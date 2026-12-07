@@ -798,6 +798,9 @@ void player_task(void *)
 {
     static int16_t pcm[AP_SENDER_FRAMES_PER_PACKET * 2];
     Command c;
+    // Decode timing, logged every 10 s while streaming.
+    int64_t stats_since = 0, read_us_total = 0, read_us_max = 0;
+    unsigned read_count = 0, reads_slow = 0, skips_seen = ap_sender_clock_skips();
 
     for (;;) {
         bool streaming = s_file && s_status.state == PlayerState::Playing;
@@ -819,7 +822,31 @@ void player_task(void *)
         }
 
         if (streaming) {
+            int64_t t0 = esp_timer_get_time();
             size_t n = audio_file_read(s_file, pcm, AP_SENDER_FRAMES_PER_PACKET);
+            int64_t took = esp_timer_get_time() - t0;
+            read_us_total += took;
+            read_count++;
+            if (took > read_us_max) {
+                read_us_max = took;
+            }
+            if (took > 50000) {
+                reads_slow++;
+            }
+            if (t0 - stats_since > 10000000) {
+                int ring_kb, wait_ms;
+                cache_take_read_stats(&ring_kb, &wait_ms);
+                unsigned skips = ap_sender_clock_skips();
+                ESP_LOGI(TAG,
+                         "decode: %u reads, avg %lld us, max %lld ms, %u over 50 ms; "
+                         "read ring min %d KB, longest wait %d ms; clock skips %u",
+                         read_count, read_count ? read_us_total / read_count : 0,
+                         read_us_max / 1000, reads_slow, ring_kb, wait_ms, skips - skips_seen);
+                skips_seen = skips;
+                stats_since = t0;
+                read_us_total = read_us_max = 0;
+                read_count = reads_slow = 0;
+            }
             if (n == 0) {
                 if (!open_track(s_index + 1)) {
                     finish_playlist();

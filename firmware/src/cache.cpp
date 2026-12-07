@@ -535,10 +535,22 @@ void reader_task(void *arg)
     vTaskDeleteWithCaps(nullptr);
 }
 
+// Playback read stats (cache_take_read_stats): lowest ring fill seen before
+// a read, and the longest a read waited for data.
+size_t s_ring_min = SIZE_MAX;
+int64_t s_wait_max_us;
+
 size_t io_read(void *ctx, void *out, size_t len)
 {
     auto *r = static_cast<Reader *>(ctx);
     size_t got = 0;
+    if (r->playing) {
+        size_t fill = xStreamBufferBytesAvailable(r->ring);
+        if (fill < s_ring_min && !(xEventGroupGetBits(r->events) & EV_DONE)) {
+            s_ring_min = fill;
+        }
+    }
+    int64_t t0 = esp_timer_get_time();
     while (got < len) {
         bool done = xEventGroupGetBits(r->events) & EV_DONE;
         size_t n = xStreamBufferReceive(r->ring, static_cast<uint8_t *>(out) + got, len - got,
@@ -549,6 +561,10 @@ size_t io_read(void *ctx, void *out, size_t len)
         }
     }
     r->pos += (int64_t)got;
+    int64_t waited = esp_timer_get_time() - t0;
+    if (r->playing && waited > s_wait_max_us) {
+        s_wait_max_us = waited;
+    }
     if (r->playing) {
         Lock lock;
         r->e->reader_pos = r->pos;
@@ -610,6 +626,14 @@ void kick()
 }
 
 } // namespace
+
+void cache_take_read_stats(int *ring_min_kb, int *wait_max_ms)
+{
+    *ring_min_kb = s_ring_min == SIZE_MAX ? -1 : (int)(s_ring_min / 1024);
+    *wait_max_ms = (int)(s_wait_max_us / 1000);
+    s_ring_min = SIZE_MAX;
+    s_wait_max_us = 0;
+}
 
 std::string cache_key(const char *url)
 {

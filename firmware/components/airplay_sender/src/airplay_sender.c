@@ -882,6 +882,9 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
     return 0;
 }
 
+static unsigned s_clock_skips;
+unsigned ap_sender_clock_skips(void) { return s_clock_skips; }
+
 static ap_sender_t *leader(ap_sender_t *const *ss, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -922,6 +925,7 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
         uint64_t skip = (uint64_t)(behind - 200000) * AP_SENDER_SAMPLE_RATE / 1000000;
         skip -= skip % AP_SENDER_FRAMES_PER_PACKET;
         AP_LOGW(TAG, "%lld ms behind: skipping the stream clock ahead", (long long)(behind / 1000));
+        s_clock_skips++;
         for (size_t i = 0; i < n; i++) {
             ap_sender_t *s = ss[i];
             if (s && s->connected) {
