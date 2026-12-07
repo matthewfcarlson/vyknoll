@@ -33,6 +33,15 @@ typedef struct {
  * called. */
 audio_file_t *audio_file_open_io(const audio_io_t *io, void *ctx, const char *name);
 
+/* Tags read when the file was opened (ID3v2 for MP3, Vorbis comments for
+ * FLAC), UTF-8. Empty strings when absent. */
+typedef struct {
+    char title[128];
+    char artist[96];
+    char album[128];
+} audio_meta_t;
+const audio_meta_t *audio_file_meta(const audio_file_t *f);
+
 /* Reads up to frames stereo frames into out (2 * frames samples). Returns
  * the number read; 0 at the end of the file or on error. */
 size_t audio_file_read(audio_file_t *f, int16_t *out, size_t frames);

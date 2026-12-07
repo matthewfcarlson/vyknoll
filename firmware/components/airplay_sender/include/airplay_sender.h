@@ -44,6 +44,16 @@ int ap_sender_set_volume(ap_sender_t *s, float db);
 /* Volume as 0..100 percent, mapped like pyatv. */
 int ap_sender_set_volume_pct(ap_sender_t *s, float pct);
 
+/* Now-playing text for the receiver (shown in Control Center, on a
+ * HomePod's screen...). NULL or "" fields are left out. Applies from the
+ * next frame written. */
+int ap_sender_set_metadata(ap_sender_t *s, const char *title, const char *artist,
+                           const char *album);
+
+/* Track progress: elapsed and total length in frames, at the next frame
+ * written. */
+int ap_sender_set_progress(ap_sender_t *s, uint64_t elapsed_frames, uint64_t total_frames);
+
 /* Interleaved 16-bit stereo PCM at 44.1 kHz. Blocks to pace in real time.
  * 0 on success, <0 if the session failed. */
 int ap_sender_write(ap_sender_t *s, const int16_t *pcm, size_t frames);

@@ -12,12 +12,12 @@ Vyknoll is being rebooted from scratch. The original OwnTone/turntable firmware,
 Code layout:
 
 - `firmware/components/airplay_sender/`: portable C AirPlay 2 sender (transient pairing with SRP-3072, HAP-encrypted RTSP, NTP timing, realtime PCM stream type 0x60, ChaCha20-Poly1305 audio). It follows pyatv's RAOP-over-AirPlay-2 path. Single threaded: `ap_sender_write` paces audio in real time and services the timing, control and event sockets while it waits. Only POSIX sockets and mbedTLS, so the same sources build for ESP-IDF and the host.
-- `firmware/components/audio_decode/`: MP3/FLAC/WAV to 44.1 kHz stereo s16 (vendored dr_libs, linear resampler). `audio_file_open_io` decodes from any forward-only byte source. Decoder state goes in internal RAM: in PSRAM it competes with the display scanout and FLAC drops from 12x to about 1.4x realtime.
+- `firmware/components/audio_decode/`: MP3/FLAC/WAV to 44.1 kHz stereo s16 (vendored dr_libs, linear resampler). `audio_file_open_io` decodes from any forward-only byte source. `audio_file_meta` gives title/artist/album from ID3v2 or Vorbis comments (fuzzed under ASan on the host). Decoder state goes in internal RAM: in PSRAM it competes with the display scanout and FLAC drops from 12x to about 1.4x realtime.
 - `tools/host_sender/`: macOS/Linux build of both components (mbedTLS taken from the PlatformIO ESP-IDF package) with an `ap_send` driver. Use it to test protocol changes against a real HomePod without flashing. `AP_DEBUG=1` logs RTSP traffic; `AP_DUMP=<dir>` writes request bodies; `ap_send --srp ...` prints SRP values for comparison with srptools; `--decode` / `--decode-fwd` decode a file to raw PCM (the second through a forward-only source, as HTTP does).
 - `firmware/src/` (the app):
   - `main.cpp`: NVS, settings, display, SD, Wi-Fi, then the modules below. Wi-Fi is set with `pio run -t menuconfig` (Vyknoll menu) and ends up in the gitignored `sdkconfig.matouch-s3-4in`. Nothing plays at boot.
   - `receivers`: mDNS browse for `_airplay._tcp`; marks speakers that need pairing (flags/sf bits 0x8, 0x200, or act=2) as not playable.
-  - `player`: task on core 1. Plays a directory, file, album URL or track URL to a receiver as one continuous stream (skip/pause flush the receiver).
+  - `player`: task on core 1. Plays a directory, file, album URL or track URL to a receiver as one continuous stream (skip/pause flush the receiver). Sends now-playing text and progress to the receiver (`ap_sender_set_metadata`/`_progress`; HomePods answer 200).
   - `http_stream`: a download task fills a 256 KB PSRAM buffer ahead of the decoder. Albums are a directory listing (nginx autoindex, `python3 -m http.server`) or an .m3u playlist.
   - `storage`: SD card over SPI at `/sdcard` (shares SCK/MOSI with the LCD init bus).
   - `nfc` (PN532 over I2C, address 0x24), `settings` (NVS: room, volume, tag table), `app` (tag placed: look up album, play in the saved room).
@@ -25,6 +25,7 @@ Code layout:
   - `console`: line console on the native USB port. `help` lists commands: scan, play, stop, pause, next, prev, vol, room, tags, learn, tap, bench, heap.
 - `board.h` has the pin map from Makerfabs' kit (`ESP32-S3-Parallel-TFT-with-Touch-4inch/kit`).
 - Config: `firmware/sdkconfig.defaults` (PSRAM, mbedTLS ChaChaPoly/HKDF, sockets, LVGL, RGB panel) and `firmware/partitions.csv` (dual-slot OTA, rollback enabled). After changing `sdkconfig.defaults`, delete `sdkconfig.matouch-s3-4in` so it is regenerated. That also erases the Wi-Fi credentials set in menuconfig, so re-enter them afterwards.
+- Adding a source file to a component: PlatformIO keeps its CMake configuration, so `touch CMakeLists.txt` (or the component's) before `pio run`, or the link fails with undefined references.
 - `.github/workflows/build.yml`: CI build of the firmware and the host tool. Releases/OTA are planned along the lines of `~/git/eink_pictureframe`'s tag-triggered, signed `release-firmware.yml`.
 
 Verified on hardware (2026-12-06): the host sender completes 120 s sessions at about 4% CPU with no retransmits. On the board, SRP takes about 450 ms and a session is up about 1 s after the request; a 3-track MP3/FLAC/WAV album streamed over HTTP played on OfficePod with track changes. The GT911 answers at 0x5D. The board has two USB-C ports: flashing, logs and the console use the native USB port (`/dev/cu.usbmodem*`). Use a data-capable cable: a charge-only cable shows no USB device at all. Not yet seen on hardware: the SD card (mount times out without a card) and the PN532 (not connected).

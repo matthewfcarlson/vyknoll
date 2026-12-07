@@ -20,7 +20,7 @@ add_subdirectory(${MBEDTLS_DIR} mbedtls EXCLUDE_FROM_ALL)
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/airplay_sender)
 file(GLOB CORE_SRCS ${CORE}/src/*.c)
 set(DECODE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/audio_decode)
-set(DECODE_SRCS ${DECODE}/src/audio_file.c ${DECODE}/src/dr_impl.c)
+set(DECODE_SRCS ${DECODE}/src/audio_file.c ${DECODE}/src/audio_meta.c ${DECODE}/src/dr_impl.c)
 set_source_files_properties(${DECODE}/src/dr_impl.c PROPERTIES COMPILE_OPTIONS "-w")
 
 add_executable(ap_send main.c ${CORE_SRCS} ${DECODE_SRCS})

@@ -878,6 +878,56 @@ int ap_sender_set_volume(ap_sender_t *s, float db)
                 (size_t)n, NULL);
 }
 
+/* DMAP item: 4-char code, 32-bit big-endian length, data. */
+static size_t dmap_string(uint8_t *out, size_t cap, size_t pos, const char *code, const char *v)
+{
+    if (!v || !v[0]) {
+        return pos;
+    }
+    size_t len = strlen(v);
+    if (pos + 8 + len > cap) {
+        return pos;
+    }
+    memcpy(out + pos, code, 4);
+    put_be32(out + pos + 4, (uint32_t)len);
+    memcpy(out + pos + 8, v, len);
+    return pos + 8 + len;
+}
+
+int ap_sender_set_metadata(ap_sender_t *s, const char *title, const char *artist,
+                           const char *album)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    uint8_t body[1024];
+    size_t n = 8; /* mlit header filled in below */
+    n = dmap_string(body, sizeof(body), n, "minm", title);
+    n = dmap_string(body, sizeof(body), n, "asar", artist);
+    n = dmap_string(body, sizeof(body), n, "asal", album);
+    memcpy(body, "mlit", 4);
+    put_be32(body + 4, (uint32_t)(n - 8));
+    char headers[64];
+    snprintf(headers, sizeof(headers), "RTP-Info: seq=%u;rtptime=%u\r\n", (unsigned)s->rtpseq,
+             (unsigned)rtptime(s));
+    return rtsp(s, "SET_PARAMETER", NULL, headers, "application/x-dmap-tagged", body, n, NULL);
+}
+
+int ap_sender_set_progress(ap_sender_t *s, uint64_t elapsed_frames, uint64_t total_frames)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    uint32_t now = rtptime(s);
+    uint32_t start = now - (uint32_t)elapsed_frames;
+    uint32_t end = start + (uint32_t)total_frames;
+    char body[64];
+    int n = snprintf(body, sizeof(body), "progress: %u/%u/%u", (unsigned)start, (unsigned)now,
+                     (unsigned)end);
+    return rtsp(s, "SET_PARAMETER", NULL, NULL, "text/parameters", (const uint8_t *)body,
+                (size_t)n, NULL);
+}
+
 int ap_sender_set_volume_pct(ap_sender_t *s, float pct)
 {
     if (pct <= 0.0f) {

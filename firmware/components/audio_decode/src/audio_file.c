@@ -8,20 +8,24 @@
 #include "dr_flac.h"
 #include "dr_mp3.h"
 #include "dr_wav.h"
+#include "audio_meta.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
 /* Decoder state is touched for every sample: keep it in internal RAM when
  * there is room. PSRAM is shared with the display's framebuffer scanout,
  * which makes it several times slower. */
+/* Large blocks (tags with cover art) go to PSRAM: they are read once, and
+ * internal RAM is needed by Wi-Fi. */
+#define AD_INTERNAL_MAX (40 * 1024)
 static void *ad_malloc(size_t n)
 {
-    void *p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void *p = n <= AD_INTERNAL_MAX ? heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : NULL;
     return p ? p : heap_caps_malloc(n, MALLOC_CAP_8BIT);
 }
 static void *ad_realloc(void *p, size_t n)
 {
-    void *q = heap_caps_realloc(p, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void *q = n <= AD_INTERNAL_MAX ? heap_caps_realloc(p, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : NULL;
     return q ? q : heap_caps_realloc(p, n, MALLOC_CAP_8BIT);
 }
 #define ad_free heap_caps_free
@@ -76,6 +80,8 @@ struct audio_file {
     int16_t cur[2];
     int primed;
 
+    audio_meta_t meta;
+
     /* Custom byte source (NULL for local files). */
     const audio_io_t *io;
     void *io_ctx;
@@ -129,6 +135,31 @@ static int io_tell_generic(void *u, int64_t *pos)
 static drmp3_bool32 io_tell_mp3(void *u, drmp3_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
 static drflac_bool32 io_tell_flac(void *u, drflac_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
 static drwav_bool32 io_tell_wav(void *u, drwav_int64 *p) { int64_t v; int ok = io_tell_generic(u, &v); *p = v; return ok; }
+
+static void on_meta_mp3(void *u, const drmp3_metadata *m)
+{
+    audio_file_t *f = u;
+    if (m->type == DRMP3_METADATA_TYPE_ID3V2) {
+        audio_meta_parse_id3v2(&f->meta, m->pRawData, m->rawDataSize);
+    }
+}
+
+static void on_meta_flac(void *u, drflac_metadata *m)
+{
+    audio_file_t *f = u;
+    if (m->type == DRFLAC_METADATA_BLOCK_TYPE_VORBIS_COMMENT) {
+        drflac_vorbis_comment_iterator it;
+        drflac_init_vorbis_comment_iterator(&it, m->data.vorbis_comment.commentCount,
+                                            m->data.vorbis_comment.pComments);
+        drflac_uint32 len;
+        const char *c;
+        while ((c = drflac_next_vorbis_comment(&it, &len)) != NULL) {
+            audio_meta_parse_vorbis_comment(&f->meta, c, len);
+        }
+    }
+}
+
+const audio_meta_t *audio_file_meta(const audio_file_t *f) { return &f->meta; }
 
 static audio_file_t *finish_open(audio_file_t *f, int ok)
 {
@@ -200,10 +231,10 @@ audio_file_t *audio_file_open(const char *path)
     int ok = 0;
     switch (f->kind) {
     case KIND_MP3:
-        ok = drmp3_init_file(&f->d.mp3, path, &MP3_ALLOC);
+        ok = drmp3_init_file_with_metadata(&f->d.mp3, path, on_meta_mp3, f, &MP3_ALLOC);
         break;
     case KIND_FLAC:
-        f->d.flac = drflac_open_file(path, &FLAC_ALLOC);
+        f->d.flac = drflac_open_file_with_metadata(path, on_meta_flac, f, &FLAC_ALLOC);
         ok = f->d.flac != NULL;
         break;
     case KIND_WAV:
@@ -228,10 +259,10 @@ audio_file_t *audio_file_open_io(const audio_io_t *io, void *ctx, const char *na
     int ok = 0;
     switch (f->kind) {
     case KIND_MP3:
-        ok = drmp3_init(&f->d.mp3, io_read, io_seek_mp3, io_tell_mp3, NULL, f, &MP3_ALLOC);
+        ok = drmp3_init(&f->d.mp3, io_read, io_seek_mp3, io_tell_mp3, on_meta_mp3, f, &MP3_ALLOC);
         break;
     case KIND_FLAC:
-        f->d.flac = drflac_open(io_read, io_seek_flac, io_tell_flac, f, &FLAC_ALLOC);
+        f->d.flac = drflac_open_with_metadata(io_read, io_seek_flac, io_tell_flac, on_meta_flac, f, &FLAC_ALLOC);
         ok = f->d.flac != NULL;
         break;
     case KIND_WAV:

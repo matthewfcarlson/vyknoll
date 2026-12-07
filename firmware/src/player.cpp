@@ -62,9 +62,24 @@ void update_status()
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(s_status.receiver, sizeof(s_status.receiver), "%s", s_connected_receiver);
+    s_status.artist[0] = 0;
+    s_status.album[0] = 0;
     if (s_index >= 0 && s_index < (int)s_tracks.size()) {
-        snprintf(s_status.track, sizeof(s_status.track), "%s",
-                 url_display_name(s_tracks[s_index]).c_str());
+        const audio_meta_t *m = s_file ? audio_file_meta(s_file) : nullptr;
+        if (m && m->title[0]) {
+            snprintf(s_status.track, sizeof(s_status.track), "%s", m->title);
+        } else {
+            std::string name = url_display_name(s_tracks[s_index]);
+            size_t dot = name.find_last_of('.');
+            if (dot != std::string::npos && dot > 0) {
+                name.resize(dot);
+            }
+            snprintf(s_status.track, sizeof(s_status.track), "%s", name.c_str());
+        }
+        if (m) {
+            snprintf(s_status.artist, sizeof(s_status.artist), "%s", m->artist);
+            snprintf(s_status.album, sizeof(s_status.album), "%s", m->album);
+        }
     } else {
         s_status.track[0] = 0;
     }
@@ -171,6 +186,21 @@ bool connect_to(const char *receiver)
     return true;
 }
 
+// Now-playing info for the receiver (Control Center, HomePod screens).
+// Failures are only logged: not every receiver takes metadata.
+void announce_track()
+{
+    if (!s_connected || !s_file) {
+        return;
+    }
+    PlayerStatus st = player_status();
+    ap_sender_set_metadata(s_sender, st.track, st.artist, st.album);
+    uint64_t len = audio_file_length_frames(s_file);
+    if (len > 0) {
+        ap_sender_set_progress(s_sender, s_frames_played, len);
+    }
+}
+
 bool open_track(int index)
 {
     close_file();
@@ -184,6 +214,7 @@ bool open_track(int index)
                      s_tracks[index].c_str(), (unsigned)audio_file_source_rate(s_file),
                      (unsigned)audio_file_source_channels(s_file));
             update_status();
+            announce_track();
             return true;
         }
         ESP_LOGW(TAG, "cannot decode %s, skipping", s_tracks[index].c_str());

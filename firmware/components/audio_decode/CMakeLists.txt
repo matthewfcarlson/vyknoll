@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "src/audio_file.c" "src/dr_impl.c"
+    SRCS "src/audio_file.c" "src/audio_meta.c" "src/dr_impl.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "third_party"
     PRIV_REQUIRES heap)

@@ -114,6 +114,8 @@ int main(int argc, char **argv)
         }
         fprintf(stderr, "%u Hz %u ch -> %zu frames at 44100\n", audio_file_source_rate(f),
                 audio_file_source_channels(f), total);
+        const audio_meta_t *m = audio_file_meta(f);
+        fprintf(stderr, "title=[%s] artist=[%s] album=[%s]\n", m->title, m->artist, m->album);
         audio_file_close(f);
         fclose(out);
         return 0;
@@ -148,6 +150,17 @@ int main(int argc, char **argv)
         return 1;
     }
     ap_sender_set_volume_pct(s, volume);
+    if (af) {
+        const audio_meta_t *m = audio_file_meta(af);
+        if (m->title[0] || m->artist[0] || m->album[0]) {
+            int rc = ap_sender_set_metadata(s, m->title, m->artist, m->album);
+            fprintf(stderr, "metadata -> %d\n", rc);
+        }
+        if (audio_file_length_frames(af)) {
+            int rc = ap_sender_set_progress(s, 0, audio_file_length_frames(af));
+            fprintf(stderr, "progress -> %d\n", rc);
+        }
+    }
 
     int16_t buf[352 * 2];
     long total = (long)(seconds * 44100);

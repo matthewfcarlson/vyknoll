@@ -11,7 +11,9 @@ enum class PlayerState { Idle, Connecting, Playing, Paused, Error };
 struct PlayerStatus {
     PlayerState state;
     char receiver[64];
-    char track[96];  // file name of the current track
+    char track[128];  // title tag, or the file name without extension
+    char artist[96];
+    char album[128];
     int track_index; // 0-based
     int track_count;
     int volume;      // 0..100

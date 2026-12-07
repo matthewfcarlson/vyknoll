@@ -24,6 +24,7 @@ constexpr uint32_t MUTED = 0x9C9188;
 lv_obj_t *s_main;
 lv_obj_t *s_room_btn_label;
 lv_obj_t *s_title;
+lv_obj_t *s_artist;
 lv_obj_t *s_subtitle;
 lv_obj_t *s_hint;
 lv_obj_t *s_play_label;
@@ -173,23 +174,31 @@ void build_main()
     lv_label_set_long_mode(s_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_font(s_title, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_align(s_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, 110);
+    lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, 96);
+
+    s_artist = lv_label_create(s_main);
+    lv_obj_set_width(s_artist, 432);
+    lv_label_set_long_mode(s_artist, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_artist, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_align(s_artist, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(s_artist, lv_color_hex(ACCENT), 0);
+    lv_obj_align(s_artist, LV_ALIGN_TOP_MID, 0, 134);
 
     s_subtitle = lv_label_create(s_main);
     lv_obj_set_style_text_color(s_subtitle, lv_color_hex(MUTED), 0);
     lv_obj_set_style_text_font(s_subtitle, &lv_font_montserrat_20, 0);
-    lv_obj_align(s_subtitle, LV_ALIGN_TOP_MID, 0, 156);
+    lv_obj_align(s_subtitle, LV_ALIGN_TOP_MID, 0, 166);
 
     s_progress = lv_bar_create(s_main);
     lv_obj_set_size(s_progress, 360, 6);
-    lv_obj_align(s_progress, LV_ALIGN_TOP_MID, 0, 196);
+    lv_obj_align(s_progress, LV_ALIGN_TOP_MID, 0, 202);
     lv_obj_set_style_bg_color(s_progress, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_bg_color(s_progress, lv_color_hex(ACCENT), LV_PART_INDICATOR);
     lv_bar_set_range(s_progress, 0, 1000);
 
     s_hint = lv_label_create(s_main);
     lv_obj_set_style_text_color(s_hint, lv_color_hex(MUTED), 0);
-    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 216);
+    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 220);
 
     // Transport
     lv_obj_t *prev = make_button(s_main, LV_SYMBOL_PREV, 72, [](lv_event_t *) { player_prev(); });
@@ -229,12 +238,8 @@ void refresh(lv_timer_t *)
     bool active = st.state == PlayerState::Playing || st.state == PlayerState::Paused;
 
     if (active) {
-        std::string t = st.track;
-        size_t dot = t.find_last_of('.');
-        if (dot != std::string::npos) {
-            t.resize(dot);
-        }
-        lv_label_set_text(s_title, t.c_str());
+        lv_label_set_text(s_title, st.track);
+        lv_label_set_text(s_artist, st.artist);
         char pos[24];
         snprintf(pos, sizeof(pos), "%lu:%02lu", (unsigned long)(st.position_ms / 60000),
                  (unsigned long)(st.position_ms / 1000 % 60));
@@ -249,6 +254,7 @@ void refresh(lv_timer_t *)
         lv_label_set_text(s_hint, st.state == PlayerState::Paused ? "Paused" : "");
     } else {
         lv_label_set_text(s_title, "Place a record");
+        lv_label_set_text(s_artist, "");
         lv_label_set_text(s_subtitle, "");
         lv_label_set_text(s_hint, st.state == PlayerState::Connecting ? "Connecting..."
                                   : st.state == PlayerState::Error    ? "Could not play"
