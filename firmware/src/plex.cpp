@@ -250,23 +250,32 @@ void plex_add_headers(esp_http_client_handle_t client, const char *url)
     esp_http_client_set_header(client, "X-Plex-Product", "Vyknoll");
     esp_http_client_set_header(client, "X-Plex-Platform", "Generic");
     esp_http_client_set_header(client, "X-Plex-Version", "1.0");
+    // The target must match the start.<container> of the URL. Plex honours
+    // the sample rate limit (24-bit stays 24-bit: bitDepth is ignored).
     esp_http_client_set_header(
         client, "X-Plex-Client-Profile-Extra",
-        "add-transcode-target(type=musicProfile&context=streaming&protocol=http"
-        "&container=mp3&audioCodec=mp3)");
+        strstr(url, "/start.flac?") || strstr(url, "/decision?container=flac")
+            ? "add-transcode-target(type=musicProfile&context=streaming&protocol=http"
+              "&container=flac&audioCodec=flac)+add-limitation(scope=musicCodec&scopeName=flac"
+              "&type=upperBound&name=audio.samplingRate&value=44100)"
+            : "add-transcode-target(type=musicProfile&context=streaming&protocol=http"
+              "&container=mp3&audioCodec=mp3)");
 }
 
 void plex_before_open(const char *url)
 {
     // A transcode is only reliably accepted after a decision request with
     // the same parameters and session (what Plex's own clients do).
-    static const char START[] = "/music/:/transcode/universal/start.mp3?";
+    static const char START[] = "/music/:/transcode/universal/start.";
     const char *p = plex_owns_url(url) && !plex_offline() ? strstr(url, START) : nullptr;
-    if (!p) {
+    const char *q = p ? strchr(p, '?') : nullptr;
+    if (!q) {
         return;
     }
-    std::string dec = std::string(url, p - url) + "/music/:/transcode/universal/decision?" +
-                      (p + sizeof(START) - 1);
+    // decision?container=<c>&... (the container also picks the headers).
+    std::string container(p + sizeof(START) - 1, q);
+    std::string dec = std::string(url, p - url) +
+                      "/music/:/transcode/universal/decision?container=" + container + "&" + (q + 1);
     esp_http_client_config_t cfg = {};
     cfg.url = dec.c_str();
     cfg.timeout_ms = 8000;
@@ -335,28 +344,50 @@ std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<T
         if (!pkey[0]) {
             continue;
         }
-        // MP3, FLAC and WAV are fetched as they are. Anything else (AAC,
-        // ALAC, Opus, WMA: about 4% of the library) is converted to MP3 by
-        // Plex's transcoder, which streams it at once (no Range support).
+        // What goes on the card (CONFIG_VYKNOLL_CACHE_*): the file as it is,
+        // or a conversion by Plex's transcoder, which streams it at once (no
+        // Range support). AAC, ALAC, Opus and WMA (about 4% of the library)
+        // are always converted to MP3: the board cannot decode them.
         const char *container = str(media, "container");
+        bool decodable = strcmp(container, "mp3") == 0 || strcmp(container, "flac") == 0 ||
+                         strcmp(container, "wav") == 0;
+        // FLAC above CD rate: 16/44.1 FLAC cannot exceed PCM's 1411 kbps.
+        bool hires = strcmp(container, "flac") == 0 && num(media, "bitrate") > 1411;
+        const char *convert = nullptr; // "mp3" or "flac"
+        if (!decodable) {
+            convert = "mp3";
+        }
+#if CONFIG_VYKNOLL_CACHE_MP3
+        if (strcmp(container, "mp3") != 0) {
+            convert = "mp3";
+        }
+#elif CONFIG_VYKNOLL_CACHE_HIRES_TO_44K
+        if (hires) {
+            convert = "flac";
+        }
+#endif
+        (void)hires;
         std::string url = std::string(CONFIG_VYKNOLL_PLEX_URL);
-        if (strcmp(container, "mp3") == 0 || strcmp(container, "flac") == 0 ||
-            strcmp(container, "wav") == 0) {
+        if (!convert) {
             url += pkey;
         } else {
-            char q[220];
+            char q[240];
             snprintf(q, sizeof(q),
-                     "/music/:/transcode/universal/start.mp3?path=%%2Flibrary%%2Fmetadata%%2F%s"
+                     "/music/:/transcode/universal/start.%s?path=%%2Flibrary%%2Fmetadata%%2F%s"
                      "&mediaIndex=0&partIndex=0&protocol=http&directPlay=0&directStream=0"
-                     "&musicBitrate=320&session=vyknoll-%08lx",
-                     str(t, "ratingKey"), (unsigned long)esp_random());
+                     "%s&session=vyknoll-%08lx",
+                     convert, str(t, "ratingKey"),
+                     strcmp(convert, "mp3") == 0 ? "&musicBitrate=320" : "",
+                     (unsigned long)esp_random());
             url += q;
-            ESP_LOGI(TAG, "track %s is %s: converting to MP3", str(t, "ratingKey"), container);
+            ESP_LOGI(TAG, "track %s is %s (%d kbps): converting to %s", str(t, "ratingKey"),
+                     container, num(media, "bitrate"), convert);
         }
         const char *artist = str(t, "originalTitle"); // track artist, if not the album's
         tracks.push_back({num(t, "parentIndex"), num(t, "index"), url,
                           {str(t, "title"), artist[0] ? artist : str(t, "grandparentTitle"),
-                           str(t, "parentTitle"), str(t, "parentThumb")}});
+                           str(t, "parentTitle"), str(t, "parentThumb"),
+                           (uint32_t)std::max(0, num(t, "duration"))}});
     }
     cJSON_Delete(doc);
     std::stable_sort(tracks.begin(), tracks.end(), [](const Track &a, const Track &b) {

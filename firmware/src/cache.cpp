@@ -649,7 +649,7 @@ std::string cache_key(const char *url)
     if ((p = u.find("/library/parts/")) != std::string::npos) {
         snprintf(key, sizeof(key), "p%lu.%s", strtoul(u.c_str() + p + 15, nullptr, 10), ext.c_str());
     } else if (is_transcode(u) && (p = u.find("metadata%2F")) != std::string::npos) {
-        snprintf(key, sizeof(key), "t%lu.mp3", strtoul(u.c_str() + p + 11, nullptr, 10));
+        snprintf(key, sizeof(key), "t%lu.%s", strtoul(u.c_str() + p + 11, nullptr, 10), ext.c_str());
     } else {
         snprintf(key, sizeof(key), "h%016llx.%s", (unsigned long long)fnv64(url), ext.c_str());
     }

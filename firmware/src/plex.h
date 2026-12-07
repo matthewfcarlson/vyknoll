@@ -7,6 +7,7 @@
 // code fetches with the token sent as a header. The token never appears in
 // URLs or logs.
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,7 @@ struct TrackInfo {
     std::string artist;
     std::string album;
     std::string thumb; // the album's art (/library/metadata/<key>/thumb/<v>), or ""
+    uint32_t duration_ms = 0; // 0 if unknown (converted streams carry no length)
 };
 
 struct PlexAlbum {

@@ -32,4 +32,24 @@ config VYKNOLL_PREFILL_RECENT
         many of the most recently added Plex albums onto the card, until it
         is 80% full. 0 prefills only tagged albums; -1 turns prefill off.
 
+choice VYKNOLL_CACHE_FORMAT
+    prompt "Format of tracks stored on the SD card"
+    default VYKNOLL_CACHE_HIRES_TO_44K
+    help
+        The board streams 16-bit 44.1 kHz to the speakers, so higher sample
+        rates only cost card space and decode time (a 24/96 FLAC takes half
+        the audio core). Converted tracks come from Plex's transcoder, which
+        cannot resume a dropped download (the track starts over).
+
+config VYKNOLL_CACHE_ORIGINAL
+    bool "Original files (AAC and other formats still converted to MP3)"
+
+config VYKNOLL_CACHE_HIRES_TO_44K
+    bool "Hi-res FLAC converted to 44.1 kHz FLAC; the rest as is"
+
+config VYKNOLL_CACHE_MP3
+    bool "Everything as MP3 320 kbps (about 3x the albums, lossy)"
+
+endchoice
+
 endmenu

@@ -148,6 +148,17 @@ Prefetch *s_prefetch;
 int s_prefetch_wanted = -1;
 constexpr uint64_t PREFETCH_BEFORE_END = 30 * AP_SENDER_SAMPLE_RATE;
 
+// Length of the current track in frames: from the file, or (converted
+// streams carry no length) from the library. 0 if unknown.
+uint64_t track_length()
+{
+    uint64_t len = s_file ? audio_file_length_frames(s_file) : 0;
+    if (len == 0 && s_index >= 0 && s_index < (int)s_track_info.size()) {
+        len = (uint64_t)s_track_info[s_index].duration_ms * AP_SENDER_SAMPLE_RATE / 1000;
+    }
+    return len;
+}
+
 // Opens a track: from the SD cache when there is a card (the only path
 // that keeps up on this Wi-Fi), else straight over HTTP, or a local file.
 audio_file_t *open_source(const char *path, bool urgent)
@@ -219,7 +230,7 @@ void maybe_prefetch()
     if (next < 0 || s_prefetch || !s_file) {
         return;
     }
-    uint64_t len = audio_file_length_frames(s_file);
+    uint64_t len = track_length();
     if (len > 0 && s_frames_played + PREFETCH_BEFORE_END < len) {
         return;
     }
@@ -279,7 +290,7 @@ void update_status()
     s_status.volume = s_volume;
     s_status.position_ms = (uint32_t)(s_frames_played * 1000 / AP_SENDER_SAMPLE_RATE);
     s_status.duration_ms =
-        s_file ? (uint32_t)(audio_file_length_frames(s_file) * 1000 / AP_SENDER_SAMPLE_RATE) : 0;
+        s_file ? (uint32_t)(track_length() * 1000 / AP_SENDER_SAMPLE_RATE) : 0;
     xSemaphoreGive(s_lock);
 }
 
@@ -627,7 +638,7 @@ void announce_to(ap_sender_t *s)
     }
     PlayerStatus st = player_status();
     ap_sender_set_metadata(s, st.track, st.artist, st.album);
-    uint64_t len = audio_file_length_frames(s_file);
+    uint64_t len = track_length();
     if (len > 0) {
         ap_sender_set_progress(s, s_frames_played, len);
     }
