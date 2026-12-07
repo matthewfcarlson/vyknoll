@@ -8,6 +8,7 @@
 
 #include "app.h"
 #include "console.h"
+#include "display.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -21,6 +22,7 @@
 #include "receivers.h"
 #include "settings.h"
 #include "storage.h"
+#include "ui.h"
 
 static const char *TAG = "vyknoll";
 
@@ -78,11 +80,16 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(err);
 
     settings_init();
+    // The display's init bus shares pins with the SD card: display first.
+    bool has_display = display_start();
     storage_mount();
     wifi_start();
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
     receivers_init();
     player_start();
+    if (has_display) {
+        ui_start();
+    }
     app_start();
     console_start();
 }
