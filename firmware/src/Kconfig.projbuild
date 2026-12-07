@@ -23,4 +23,13 @@ config VYKNOLL_PLEX_TOKEN
         Plex Web: an item's "Get Info", "View XML", the X-Plex-Token in the
         URL. Like the Wi-Fi password it stays in the gitignored sdkconfig.
 
+config VYKNOLL_PREFILL_RECENT
+    int "Prefill: recently added albums to keep on the SD card"
+    default 40
+    range -1 1000
+    help
+        While idle, the board downloads the albums assigned to tags and this
+        many of the most recently added Plex albums onto the card, until it
+        is 80% full. 0 prefills only tagged albums; -1 turns prefill off.
+
 endmenu

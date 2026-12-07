@@ -39,6 +39,15 @@ bool cache_has_head_start(const char *url);
 // being played needs the data.
 void cache_set_streaming(bool streaming);
 
+// Prefill: queues the tracks that are not on the card behind anything
+// already queued. They download only while nothing is streaming, and
+// cache_want() (an album being played) drops them. Returns how many.
+int cache_prefill(const std::vector<std::string> &urls);
+// True when nothing is queued or downloading.
+bool cache_idle();
+// True while less than LOW_WATER (80%) of the card is in use.
+bool cache_room_for_prefill();
+
 // Cache key for url (also the file name).
 std::string cache_key(const char *url);
 

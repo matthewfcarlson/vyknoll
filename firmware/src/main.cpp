@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "player.h"
+#include "prefill.h"
 #include "receivers.h"
 #include "settings.h"
 #include "cache.h"
@@ -102,5 +103,6 @@ extern "C" void app_main(void)
     }
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
     app_start();
+    prefill_start();
     console_start();
 }

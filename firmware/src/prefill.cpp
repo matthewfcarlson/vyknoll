@@ -1,0 +1,112 @@
+#include "prefill.h"
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "cache.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "plex.h"
+#include "sdkconfig.h"
+#include "settings.h"
+
+static const char *TAG = "prefill";
+
+namespace {
+
+constexpr int BOOT_DELAY_S = 60;      // let Wi-Fi, the UI and a first tap settle
+constexpr int PASS_INTERVAL_S = 3600; // look for newly added albums this often
+
+volatile const char *s_state = "starting";
+std::string s_album; // being prefilled (for the console)
+int s_done, s_total;
+
+void wait_until_idle()
+{
+    while (!cache_idle()) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+std::vector<std::string> candidates()
+{
+    std::vector<std::string> refs;
+    for (const auto &t : settings_tags()) {
+        if (is_plex_ref(t.path.c_str())) {
+            refs.push_back(t.path);
+        }
+    }
+    for (const auto &a : plex_recent_albums(CONFIG_VYKNOLL_PREFILL_RECENT)) {
+        std::string ref = plex_ref(a.key);
+        bool dup = false;
+        for (const auto &r : refs) {
+            dup = dup || r == ref;
+        }
+        if (!dup) {
+            refs.push_back(ref);
+        }
+    }
+    return refs;
+}
+
+void prefill_task(void *)
+{
+    vTaskDelay(pdMS_TO_TICKS(BOOT_DELAY_S * 1000));
+    for (;;) {
+        s_state = "listing albums";
+        std::vector<std::string> refs = candidates();
+        s_total = (int)refs.size();
+        s_done = 0;
+        int queued_albums = 0;
+        for (const auto &ref : refs) {
+            if (!cache_room_for_prefill()) {
+                s_state = "card full enough (80%)";
+                break;
+            }
+            s_album = ref;
+            s_state = "fetching track list";
+            std::vector<std::string> urls = plex_album_tracks(ref.c_str());
+            // Again after each wait: playing an album drops the prefill queue.
+            // At most a few rounds: a track that keeps failing is left for the next pass.
+            for (int round = 0; round < 4; round++) {
+                int n = cache_prefill(urls);
+                if (n == 0) {
+                    break;
+                }
+                if (round == 0) {
+                    ESP_LOGI(TAG, "%s: %d of %u tracks to download", ref.c_str(), n,
+                             (unsigned)urls.size());
+                    queued_albums++;
+                }
+                s_state = "downloading";
+                wait_until_idle();
+            }
+            s_done++;
+        }
+        s_album.clear();
+        if (strcmp((const char *)s_state, "card full enough (80%)") != 0) {
+            s_state = "up to date";
+        }
+        ESP_LOGI(TAG, "pass done: %d of %d albums needed downloads", queued_albums, s_total);
+        vTaskDelay(pdMS_TO_TICKS(PASS_INTERVAL_S * 1000));
+    }
+}
+
+} // namespace
+
+void prefill_start()
+{
+    if (CONFIG_VYKNOLL_PREFILL_RECENT < 0 || !cache_ready() || !plex_configured()) {
+        s_state = "off";
+        return;
+    }
+    xTaskCreatePinnedToCore(prefill_task, "prefill", 6 * 1024, nullptr, 1, nullptr, 0);
+}
+
+void prefill_print(void (*print)(const char *fmt, ...))
+{
+    print("prefill: %s; album %d of %d %s\n", (const char *)s_state, s_done + (s_album.empty() ? 0 : 1),
+          s_total, s_album.c_str());
+}

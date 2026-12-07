@@ -40,6 +40,8 @@ constexpr size_t WRITE_CHUNK = 16 * 1024;         // DMA-capable, internal RAM
 constexpr size_t READ_CHUNK = 8 * 1024;
 constexpr size_t RING_BYTES = 256 * 1024;         // PSRAM, per open track
 constexpr int MAX_FAILS = 3;
+constexpr int HIGH_WATER_PCT = 90; // idle eviction starts above this much of the card in use
+constexpr int LOW_WATER_PCT = 80;  // and stops here; prefill also stops here
 
 struct Entry {
     std::string url;
@@ -49,10 +51,12 @@ struct Entry {
     bool complete = false;
     int fails = 0;
     int64_t reader_pos = -1; // the playing track's read position, or -1
+    int readers = 0;         // open Readers (they hold the pointer)
+    bool prefill = false;    // queued by cache_prefill (waits while streaming)
 };
 
 SemaphoreHandle_t s_lock;
-std::vector<Entry *> s_entries; // never freed: one per track seen
+std::vector<Entry *> s_entries; // tracks in use; idle ones are pruned
 std::deque<Entry *> s_queue;    // download order
 Entry *s_downloading;
 volatile bool s_preempt;
@@ -103,16 +107,27 @@ Entry *entry_for(const char *url)
 
 // ------------------------------------------------------------ eviction
 
-// Frees space until RESERVE_BYTES + need are free: deletes the least
-// recently used complete tracks that are not queued.
+bool card_space(uint64_t *total, uint64_t *free_bytes)
+{
+    *total = *free_bytes = 0;
+    return esp_vfs_fat_info(STORAGE_ROOT, total, free_bytes) == ESP_OK && *total > 0;
+}
+
+void evict_until_free(uint64_t want);
+
+// Frees space until RESERVE_BYTES + need are free (on demand, before a
+// download).
 void make_room(int64_t need)
 {
+    evict_until_free(RESERVE_BYTES + (need > 0 ? (uint64_t)need : 0));
+}
+
+// Deletes the least recently used complete tracks that are not queued or
+// open until `want` bytes are free.
+void evict_until_free(uint64_t want)
+{
     uint64_t total = 0, free_bytes = 0;
-    if (esp_vfs_fat_info(STORAGE_ROOT, &total, &free_bytes) != ESP_OK) {
-        return;
-    }
-    uint64_t want = RESERVE_BYTES + (need > 0 ? (uint64_t)need : 0);
-    if (free_bytes >= want) {
+    if (!card_space(&total, &free_bytes) || free_bytes >= want) {
         return;
     }
     struct Victim {
@@ -144,9 +159,12 @@ void make_room(int64_t need)
         }
         {
             Lock lock;
-            bool queued = std::any_of(s_queue.begin(), s_queue.end(),
-                                      [&](const Entry *e) { return e->key == v.name; });
-            if (queued) {
+            bool busy = std::any_of(s_queue.begin(), s_queue.end(),
+                                    [&](const Entry *e) { return e->key == v.name; }) ||
+                        std::any_of(s_entries.begin(), s_entries.end(), [&](const Entry *e) {
+                            return e->key == v.name && e->readers > 0;
+                        });
+            if (busy) {
                 continue;
             }
             for (Entry *e : s_entries) {
@@ -346,6 +364,38 @@ bool fetch(Entry *e, uint8_t *wbuf)
     return false;
 }
 
+// Under s_lock. Forgets tracks nobody is using (a new Entry is a stat).
+void prune()
+{
+    auto idle = [](Entry *e) { return e->readers == 0 && e != s_downloading; };
+    for (Entry *&e : s_entries) {
+        if (idle(e)) {
+            delete e;
+            e = nullptr;
+        }
+    }
+    s_entries.erase(std::remove_if(s_entries.begin(), s_entries.end(),
+                                   [](Entry *e) { return e == nullptr; }),
+                    s_entries.end());
+}
+
+// Scheduled eviction while idle: above HIGH_WATER of the card in use,
+// delete least recently used tracks down to LOW_WATER.
+void housekeeping()
+{
+    static int64_t last;
+    int64_t now = esp_timer_get_time();
+    if (last && now - last < 10 * 60 * 1000000LL) {
+        return;
+    }
+    last = now;
+    uint64_t total, free_bytes;
+    if (card_space(&total, &free_bytes) && free_bytes < total / 100 * (100 - HIGH_WATER_PCT)) {
+        ESP_LOGI(TAG, "card over %d%% full: evicting down to %d%%", HIGH_WATER_PCT, LOW_WATER_PCT);
+        evict_until_free(total / 100 * (100 - LOW_WATER_PCT));
+    }
+}
+
 void download_task(void *)
 {
     uint8_t *wbuf = static_cast<uint8_t *>(heap_caps_malloc(WRITE_CHUNK, MALLOC_CAP_DMA));
@@ -355,14 +405,22 @@ void download_task(void *)
             Lock lock;
             s_preempt = false;
             while (!s_queue.empty() && (s_queue.front()->complete || s_queue.front()->fails >= MAX_FAILS)) {
+                s_queue.front()->prefill = false;
                 s_queue.pop_front();
             }
-            if (!s_queue.empty()) {
+            // Prefill only uses the air while nothing is streaming.
+            if (!s_queue.empty() && !(s_streaming && s_queue.front()->prefill)) {
                 e = s_queue.front();
             }
             s_downloading = e;
+            if (s_queue.empty()) {
+                prune();
+            }
         }
         if (!e || !wbuf) {
+            if (!s_streaming) {
+                housekeeping();
+            }
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
             continue;
         }
@@ -525,9 +583,12 @@ void io_close(void *ctx)
              EV_EXITED)) {
         xStreamBufferReset(r->ring);
     }
-    if (r->playing) {
+    {
         Lock lock;
-        r->e->reader_pos = -1;
+        if (r->playing) {
+            r->e->reader_pos = -1;
+        }
+        r->e->readers--;
     }
     vStreamBufferDelete(r->ring);
     vEventGroupDelete(r->events);
@@ -604,11 +665,15 @@ void cache_want(const std::vector<std::string> &urls, int from)
         return;
     }
     Lock lock;
-    s_queue.clear();
+    for (Entry *q : s_queue) {
+        q->prefill = false;
+    }
+    s_queue.clear(); // the album being played replaces any prefill
     size_t n = urls.size();
     for (size_t i = 0; i < n; i++) {
         Entry *e = entry_for(urls[((size_t)from + i) % n].c_str());
         e->fails = 0;
+        e->prefill = false;
         if (!e->complete) {
             s_queue.push_back(e);
         }
@@ -628,8 +693,10 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
     {
         Lock lock;
         e = entry_for(url);
+        e->readers++; // keeps prune() away until io_close
         if (!e->complete) {
             auto it = std::find(s_queue.begin(), s_queue.end(), e);
+            e->prefill = false;
             if (urgent) {
                 if (it != s_queue.end()) {
                     s_queue.erase(it);
@@ -660,6 +727,8 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
         }
         if (failed || esp_timer_get_time() > deadline) {
             ESP_LOGE(TAG, "%s: %s", e->key.c_str(), failed ? "download failed" : "timed out");
+            Lock lock;
+            e->readers--;
             return nullptr;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -680,6 +749,8 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
             vEventGroupDelete(r->events);
         }
         delete r;
+        Lock lock;
+        e->readers--;
         return nullptr;
     }
     r->ring = xStreamBufferCreateStatic(RING_BYTES, 1, r->storage, &r->ring_struct);
@@ -704,6 +775,51 @@ bool cache_has_head_start(const char *url)
 void cache_set_streaming(bool streaming)
 {
     s_streaming = streaming;
+    if (!streaming) {
+        kick(); // prefill may go on
+    }
+}
+
+int cache_prefill(const std::vector<std::string> &urls)
+{
+    if (!s_ready) {
+        return 0;
+    }
+    int queued = 0;
+    {
+        Lock lock;
+        for (const auto &u : urls) {
+            Entry *e = entry_for(u.c_str());
+            if (e->complete || std::find(s_queue.begin(), s_queue.end(), e) != s_queue.end()) {
+                continue;
+            }
+            e->prefill = true;
+            e->fails = 0;
+            s_queue.push_back(e);
+            queued++;
+        }
+    }
+    kick();
+    return queued;
+}
+
+bool cache_idle()
+{
+    if (!s_ready) {
+        return true;
+    }
+    Lock lock;
+    bool pending = std::any_of(s_queue.begin(), s_queue.end(), [](const Entry *e) {
+        return !e->complete && e->fails < MAX_FAILS;
+    });
+    return !pending && !s_downloading;
+}
+
+bool cache_room_for_prefill()
+{
+    uint64_t total, free_bytes;
+    return s_ready && card_space(&total, &free_bytes) &&
+           free_bytes > total / 100 * (100 - LOW_WATER_PCT);
 }
 
 void cache_print(void (*print)(const char *fmt, ...))
