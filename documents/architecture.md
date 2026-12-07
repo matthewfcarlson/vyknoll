@@ -8,8 +8,8 @@
 - Albums played before keep working when the NAS is off.
 - One device, one speaker at a time. The ESP32-S3 has about 120 KB of free internal RAM and 5 MB of free PSRAM.
 - Measured on the board (2026-12-06, SanDisk 32 GB card, `sdtest` console command):
-  - The SD card runs at 20 MHz SPI (it does not negotiate more): **0.6 MB/s write, 1.06 MB/s read**.
-  - A single read or write can block for **600 to 800 ms**.
+  - The SD card runs at 20 MHz SPI (it does not negotiate more): **0.9 MB/s write, 1.6 MB/s read** once formatted as below.
+  - A single read or write can block for up to about **175 ms** (770 ms on the card's original small partition).
   - HTTP downloads run at about 1 MB/s, so the card's write speed, not the network, limits caching.
 - A FLAC album is about 300 MB (850 kbps, 0.11 MB/s); an MP3 album is about 100 MB. Caching at 0.5 MB/s is still 4 to 5 times faster than FLAC plays.
 
@@ -96,8 +96,12 @@ This replaces the RAM stream for normal use: one download path writes to the car
 
 ## Eviction
 
-- **Budget:** the cache may use the card minus a reserve (10 % or 1 GB, whichever is smaller).
-- **What goes first:** when a new download needs space, whole albums are evicted, least recently played first. Evicting half an album would leave a gap in the middle of the next play.
+Writes are rare (the card is filled with the collection once) and deletes rarer still. Eviction only runs when space is short:
+
+- **High watermark (scheduled):** when the cache passes 90 % of its budget, an idle-time job evicts down to 80 %. It runs while nothing is playing, never during playback.
+- **On demand:** if a download needs space and there is none, enough is evicted immediately to fit it.
+- **Budget:** the card minus a reserve of 1 GB.
+- **What goes first:** whole albums, least recently played first. Evicting half an album would leave a gap in the middle of the next play.
 - **Protected:** the current album and the next album in the queue are never evicted.
 
 ## Prefill (policy, optional)
@@ -116,8 +120,9 @@ Every album with a tag is in the tag table, so the device knows its whole collec
 
 ## SD card
 
-- **Format:** the whole card as FAT32 with 32 KB clusters (ESP-IDF's FatFs handles FAT32; exFAT is off). The firmware can format a card from the console or the settings screen, after confirmation. The current test card is a Raspberry Pi OS card: FatFs only sees its 254 MB boot partition, and its throughput may change once the card is one FAT32 volume; measure again with `sdtest` then.
-- **Long file names:** to be enabled, for music folders copied onto the card by hand. Cache files do not need them.
+- **Format:** the whole card as one FAT32 partition with 64 KB clusters, the largest FAT32 allows (ESP-IDF's FatFs has exFAT off). Big clusters mean few FAT lookups for large audio files; the waste on small files does not matter here. The console command `format yes` does it.
+- **Measured** after formatting the 32 GB test card this way (it was a Raspberry Pi OS card before): 0.92 MB/s write, 1.63 MB/s read, worst single stall 175 ms. On the old 254 MB boot partition: 0.60, 1.06 and 770 ms.
+- **Long file names:** on (UTF-8), for music folders copied onto the card by hand. Cache files do not need them.
 - **Bus:** SPI at 20 MHz (the card did not accept 40 MHz).
 
 ## Changes from the current code
@@ -135,6 +140,6 @@ Every album with a tag is in the tag table, so the device knows its whole collec
 
 ## Open questions
 
-- **NAS access:** the design assumes plain HTTP with directory listings or `.m3u` files. Does the NAS serve HTTP, and does it need authentication (basic auth over HTTP, or HTTPS with a self-signed certificate)?
+- **NAS access:** the NAS is `teak` (192.168.155.3, unRAID). It offers Plex on port 32400 (API needs a token), NFS (`/mnt/user/Music` exported to everyone), SMB (guest can list shares) and a web UI that needs a login. Plex is the proposed source: an HTTP API with album IDs, track metadata, artwork and Range downloads, with no new protocol stack on the ESP32. NFS or SMB would need porting libnfs or libsmb2.
 - **Prefill:** on or off by default?
 - **Seeking:** cached files make seeking possible. Is a scrub bar wanted?
