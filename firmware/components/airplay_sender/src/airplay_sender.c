@@ -600,6 +600,10 @@ static void handle_control(ap_sender_t *s)
         uint16_t seq = (uint16_t)(lost + i);
         backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
         if (!e->valid || e->seq != seq) {
+            if (s->st_rtx_miss == 0) {
+                AP_LOGI(TAG, "%s: resend of %u (+%u) not kept: slot has %u (valid %d), now at %u",
+                        s->remote_ip, lost, count, e->seq, e->valid, s->rtpseq);
+            }
             s->st_rtx_miss++;
             continue;
         }
