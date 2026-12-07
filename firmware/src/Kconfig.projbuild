@@ -1,0 +1,17 @@
+menu "Vyknoll"
+
+config VYKNOLL_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+
+config VYKNOLL_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+
+config VYKNOLL_TEST_RECEIVER_IP
+    string "AirPlay receiver IP for the test tone (spike)"
+    default ""
+    help
+        Until mDNS discovery exists, the spike plays a tone to this address.
+
+endmenu

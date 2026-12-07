@@ -1,0 +1,26 @@
+# Host (macOS/Linux) build of the AirPlay sender core, for testing against
+# real receivers without flashing the ESP32. Uses the mbedTLS sources that ship
+# with ESP-IDF so the crypto is the same library as on the device.
+#
+#   cmake -S tools/host_sender -B build/host_sender && cmake --build build/host_sender
+#   build/host_sender/ap_send <homepod-ip> [seconds] [volume%]
+cmake_minimum_required(VERSION 3.16)
+project(ap_host_sender C)
+
+set(CMAKE_C_STANDARD 11)
+
+if(NOT MBEDTLS_DIR)
+  set(MBEDTLS_DIR "$ENV{HOME}/.platformio/packages/framework-espidf/components/mbedtls/mbedtls")
+endif()
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${MBEDTLS_DIR} mbedtls EXCLUDE_FROM_ALL)
+
+set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/airplay_sender)
+file(GLOB CORE_SRCS ${CORE}/src/*.c)
+
+add_executable(ap_send main.c ${CORE_SRCS})
+target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src)
+target_compile_options(ap_send PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ap_send PRIVATE mbedcrypto m)

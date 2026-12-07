@@ -1,0 +1,948 @@
+#include "airplay_sender.h"
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+
+#include "ap_conn.h"
+#include "ap_crypto.h"
+#include "ap_platform.h"
+#include "bplist.h"
+#include "srp_client.h"
+#include "tlv8.h"
+
+static const char *TAG = "ap_sender";
+
+#define USER_AGENT_PAIR "AirPlay/320.20"
+#define USER_AGENT_RTSP "AirPlay/550.10"
+#define TRANSIENT_PIN "3939"
+
+#define LATENCY_FRAMES (22050 + AP_SENDER_SAMPLE_RATE)
+#define PCM_BYTES (AP_SENDER_FRAMES_PER_PACKET * 4)
+#define RTP_HEADER 12
+#define PACKET_BYTES (RTP_HEADER + PCM_BYTES + 16 + 8)
+
+/* Packets kept for retransmission (about 2 s of audio). */
+#ifndef AP_SENDER_BACKLOG
+#define AP_SENDER_BACKLOG 256
+#endif
+
+#define RESP_CAP 8192
+#define NTP_EPOCH_OFFSET 0x83AA7E80ULL /* seconds from 1900 to 1970 */
+
+typedef struct {
+    uint16_t seq;
+    bool valid;
+    uint16_t len;
+    uint8_t data[PACKET_BYTES];
+} backlog_entry_t;
+
+struct ap_sender {
+    char name[64];
+    char device_id[24];
+
+    char remote_ip[INET_ADDRSTRLEN];
+    char local_ip[INET_ADDRSTRLEN];
+    ap_conn_t rtsp;
+    ap_conn_t events;
+    bool connected;
+
+    uint32_t session_id;
+    char dacp_id[17];
+    uint32_t active_remote;
+    int cseq;
+
+    uint8_t srp_key[64];
+    uint8_t shk[32];
+    uint64_t audio_counter;
+
+    int timing_fd;
+    int control_fd;
+    int data_fd;
+    uint16_t timing_port;
+    uint16_t control_port;
+    uint16_t remote_data_port;
+    uint16_t remote_control_port;
+
+    /* RTP clock, in frames; see pyatv's StreamContext. */
+    uint16_t rtpseq;
+    uint64_t start_ts;
+    uint64_t head_ts;
+    bool first_packet;
+    bool first_sync;
+
+    int64_t stream_start_us;
+    uint64_t frames_sent;
+    int64_t next_sync_us;
+    int64_t next_feedback_us;
+
+    int16_t pending[AP_SENDER_FRAMES_PER_PACKET * 2];
+    size_t pending_frames;
+
+    backlog_entry_t *backlog;
+    uint8_t resp_buf[RESP_CAP];
+    uint8_t event_buf[4096];
+};
+
+/* ---------------------------------------------------------------- clock */
+
+static uint64_t ntp_now(void)
+{
+    /* Any steady clock works: the receiver only relates our timing replies to
+     * our sync packets, both of which come from this clock. */
+    int64_t us = ap_now_us();
+    uint64_t sec = (uint64_t)(us / 1000000) + NTP_EPOCH_OFFSET;
+    uint64_t frac = ((uint64_t)(us % 1000000) << 32) / 1000000;
+    return (sec << 32) | frac;
+}
+
+static uint64_t ntp2ts(uint64_t ntp, uint32_t rate)
+{
+    return ((ntp >> 16) * rate) >> 16;
+}
+
+static uint64_t ts2ntp(uint64_t ts, uint32_t rate)
+{
+    return ((ts << 16) / rate) << 16;
+}
+
+static uint32_t rtptime(const ap_sender_t *s)
+{
+    return (uint32_t)(s->head_ts - s->start_ts + LATENCY_FRAMES);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = v >> 24; p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static uint16_t get_be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+
+/* ---------------------------------------------------------------- UDP */
+
+static int udp_bind(uint16_t *port_out)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    getsockname(fd, (struct sockaddr *)&addr, &len);
+    *port_out = ntohs(addr.sin_port);
+    return fd;
+}
+
+static void udp_send_to(int fd, const char *ip, uint16_t port, const void *data, size_t len)
+{
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, ip, &addr.sin_addr);
+    sendto(fd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+}
+
+/* ---------------------------------------------------------------- RTSP */
+
+static void service_aux(ap_sender_t *s, int timeout_ms);
+
+typedef struct {
+    int status;
+    const uint8_t *body;
+    size_t body_len;
+} rtsp_resp_t;
+
+/* Send a request on the main connection and wait for its response.
+ * extra_headers: zero or more "Name: value\r\n" lines. */
+static int request(ap_sender_t *s, const char *method, const char *uri, const char *protocol,
+                   const char *user_agent, const char *extra_headers, const char *content_type,
+                   const uint8_t *body, size_t body_len, rtsp_resp_t *resp)
+{
+    char head[1024];
+    int n;
+    int cseq = -1;
+
+    if (strcmp(protocol, "RTSP/1.0") == 0) {
+        cseq = s->cseq++;
+        n = snprintf(head, sizeof(head),
+                     "%s %s %s\r\n"
+                     "CSeq: %d\r\n"
+                     "User-Agent: %s\r\n"
+                     "DACP-ID: %s\r\n"
+                     "Active-Remote: %u\r\n"
+                     "Client-Instance: %s\r\n"
+                     "%s",
+                     method, uri, protocol, cseq, user_agent, s->dacp_id,
+                     (unsigned)s->active_remote, s->dacp_id, extra_headers ? extra_headers : "");
+    } else {
+        n = snprintf(head, sizeof(head),
+                     "%s %s %s\r\n"
+                     "User-Agent: %s\r\n"
+                     "Connection: keep-alive\r\n"
+                     "%s",
+                     method, uri, protocol, user_agent, extra_headers ? extra_headers : "");
+    }
+    if (content_type) {
+        n += snprintf(head + n, sizeof(head) - (size_t)n, "Content-Type: %s\r\n", content_type);
+    }
+    n += snprintf(head + n, sizeof(head) - (size_t)n, "Content-Length: %u\r\n\r\n",
+                  (unsigned)body_len);
+    if (n >= (int)sizeof(head)) {
+        return -1;
+    }
+
+    AP_LOGD(TAG, "> %s %s (%u bytes)", method, uri, (unsigned)body_len);
+#ifndef ESP_PLATFORM
+    if (getenv("AP_DUMP") && body_len) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/req_%d.bin", getenv("AP_DUMP"), cseq);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(body, 1, body_len, f);
+            fclose(f);
+        }
+    }
+#endif
+    if (ap_conn_send(&s->rtsp, head, (size_t)n) != 0 ||
+        (body_len && ap_conn_send(&s->rtsp, body, body_len) != 0)) {
+        AP_LOGE(TAG, "send %s failed", method);
+        return -1;
+    }
+
+    int64_t deadline = ap_now_us() + 5000000;
+    for (;;) {
+        ap_msg_t msg;
+        /* The receiver may wait for timing replies or event channel answers
+         * before it responds here, so keep serving those sockets. */
+        int rc = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 10);
+        if (rc == 1 && ap_now_us() < deadline) {
+            service_aux(s, 10);
+            continue;
+        }
+        if (rc != 0) {
+            AP_LOGE(TAG, "%s %s: no response (%d)", method, uri, rc);
+            return -1;
+        }
+        if (cseq >= 0 && msg.cseq >= 0 && msg.cseq != cseq) {
+            AP_LOGD(TAG, "skipping response for CSeq %d", msg.cseq);
+            continue;
+        }
+        AP_LOGD(TAG, "< %s (%u bytes)", msg.start_line, (unsigned)msg.body_len);
+        if (resp) {
+            resp->status = msg.status;
+            resp->body = msg.body;
+            resp->body_len = msg.body_len;
+        }
+        if (msg.status != 200) {
+            AP_LOGE(TAG, "%s %s -> %s", method, uri, msg.start_line);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+static int rtsp(ap_sender_t *s, const char *method, const char *uri, const char *headers,
+                const char *content_type, const uint8_t *body, size_t len, rtsp_resp_t *resp)
+{
+    char default_uri[64];
+    if (!uri) {
+        snprintf(default_uri, sizeof(default_uri), "rtsp://%s/%u", s->local_ip,
+                 (unsigned)s->session_id);
+        uri = default_uri;
+    }
+    return request(s, method, uri, "RTSP/1.0", USER_AGENT_RTSP, headers, content_type, body, len,
+                   resp);
+}
+
+/* ---------------------------------------------------------------- pairing */
+
+#define PAIR_HEADERS "X-Apple-HKP: 4\r\n"
+
+static int pair_transient(ap_sender_t *s)
+{
+    uint8_t tlv_buf[1024];
+    tlv8_writer_t w;
+    rtsp_resp_t resp;
+
+    if (request(s, "POST", "/pair-pin-start", "HTTP/1.1", USER_AGENT_PAIR, PAIR_HEADERS,
+                "application/octet-stream", NULL, 0, &resp) != 0) {
+        return -1;
+    }
+
+    /* M1: method 0 (pair-setup), state 1, flags: transient */
+    tlv8_writer_init(&w, tlv_buf, sizeof(tlv_buf));
+    tlv8_add_u8(&w, TLV_METHOD, 0);
+    tlv8_add_u8(&w, TLV_STATE, 1);
+    tlv8_add_u8(&w, TLV_FLAGS, 0x10);
+    if (request(s, "POST", "/pair-setup", "HTTP/1.1", USER_AGENT_PAIR, PAIR_HEADERS,
+                "application/octet-stream", tlv_buf, w.len, &resp) != 0) {
+        return -1;
+    }
+
+    /* M2: salt and B */
+    uint8_t salt[16], server_pub[SRP_PRIME_BYTES], err;
+    size_t salt_len = 0, pub_len = 0, err_len;
+    if (tlv8_get(resp.body, resp.body_len, TLV_ERROR, &err, 1, &err_len)) {
+        AP_LOGE(TAG, "pair-setup M2 error %u (is speaker access restricted?)", err);
+        return -1;
+    }
+    if (!tlv8_get(resp.body, resp.body_len, TLV_SALT, salt, sizeof(salt), &salt_len) ||
+        !tlv8_get(resp.body, resp.body_len, TLV_PUBLIC_KEY, server_pub, sizeof(server_pub),
+                  &pub_len)) {
+        AP_LOGE(TAG, "pair-setup M2 missing salt/public key");
+        return -1;
+    }
+
+    uint8_t a[32];
+    ap_random(a, sizeof(a));
+    srp_client_result_t *srp = malloc(sizeof(*srp));
+    if (!srp) {
+        return -1;
+    }
+    int64_t t0 = ap_now_us();
+    int rc = srp_client_compute("Pair-Setup", TRANSIENT_PIN, a, sizeof(a), salt, salt_len,
+                                server_pub, pub_len, srp);
+    memset(a, 0, sizeof(a));
+    AP_LOGI(TAG, "SRP computed in %d ms", (int)((ap_now_us() - t0) / 1000));
+    if (rc != 0) {
+        free(srp);
+        return -1;
+    }
+
+    /* M3: A and M1 */
+    tlv8_writer_init(&w, tlv_buf, sizeof(tlv_buf));
+    tlv8_add_u8(&w, TLV_STATE, 3);
+    tlv8_add(&w, TLV_PUBLIC_KEY, srp->pub_a, srp->pub_a_len);
+    tlv8_add(&w, TLV_PROOF, srp->proof, sizeof(srp->proof));
+    if (w.overflow ||
+        request(s, "POST", "/pair-setup", "HTTP/1.1", USER_AGENT_PAIR, PAIR_HEADERS,
+                "application/octet-stream", tlv_buf, w.len, &resp) != 0) {
+        free(srp);
+        return -1;
+    }
+
+    /* M4: server proof */
+    uint8_t m2[64];
+    size_t m2_len = 0;
+    if (tlv8_get(resp.body, resp.body_len, TLV_ERROR, &err, 1, &err_len)) {
+        AP_LOGE(TAG, "pair-setup M4 error %u (SRP proof rejected)", err);
+        free(srp);
+        return -1;
+    }
+    if (tlv8_get(resp.body, resp.body_len, TLV_PROOF, m2, sizeof(m2), &m2_len) &&
+        (m2_len != 64 || memcmp(m2, srp->expected_server_proof, 64) != 0)) {
+        AP_LOGE(TAG, "pair-setup M4 server proof mismatch");
+        free(srp);
+        return -1;
+    }
+
+    memcpy(s->srp_key, srp->session_key, 64);
+    free(srp);
+
+    uint8_t out_key[32], in_key[32];
+    ap_hkdf_sha512("Control-Salt", "Control-Write-Encryption-Key", s->srp_key, 64, out_key);
+    ap_hkdf_sha512("Control-Salt", "Control-Read-Encryption-Key", s->srp_key, 64, in_key);
+    ap_conn_enable_encryption(&s->rtsp, out_key, in_key);
+    memset(out_key, 0, sizeof(out_key));
+    memset(in_key, 0, sizeof(in_key));
+    AP_LOGI(TAG, "transient pairing done, control channel encrypted");
+    return 0;
+}
+
+/* ---------------------------------------------------------------- setup */
+
+static void uuid_string(char out[37])
+{
+    uint8_t b[16];
+    ap_random(b, sizeof(b));
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    snprintf(out, 37,
+             "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", b[0], b[1],
+             b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14],
+             b[15]);
+}
+
+static int setup_session(ap_sender_t *s, uint16_t *event_port)
+{
+    uint8_t body[1024];
+    bplist_writer_t w;
+    bplist_dict_builder_t d = {0};
+    char uuid[37];
+    uuid_string(uuid);
+
+    bplist_writer_init(&w, body, sizeof(body));
+    bplist_dict_put(&w, &d, "deviceID", bplist_add_string(&w, s->device_id));
+    bplist_dict_put(&w, &d, "sessionUUID", bplist_add_string(&w, uuid));
+    bplist_dict_put(&w, &d, "timingPort", bplist_add_int(&w, s->timing_port));
+    bplist_dict_put(&w, &d, "timingProtocol", bplist_add_string(&w, "NTP"));
+    bplist_dict_put(&w, &d, "isMultiSelectAirPlay", bplist_add_bool(&w, true));
+    bplist_dict_put(&w, &d, "groupContainsGroupLeader", bplist_add_bool(&w, false));
+    bplist_dict_put(&w, &d, "macAddress", bplist_add_string(&w, s->device_id));
+    bplist_dict_put(&w, &d, "model", bplist_add_string(&w, "Vyknoll1,1"));
+    bplist_dict_put(&w, &d, "name", bplist_add_string(&w, s->name));
+    bplist_dict_put(&w, &d, "senderSupportsRelay", bplist_add_bool(&w, false));
+    bplist_dict_put(&w, &d, "sourceVersion", bplist_add_string(&w, "690.7.1"));
+    bplist_dict_put(&w, &d, "statsCollectionEnabled", bplist_add_bool(&w, false));
+    size_t len = bplist_finish(&w, bplist_dict_add(&w, &d));
+    if (len == 0) {
+        AP_LOGE(TAG, "SETUP plist too big");
+        return -1;
+    }
+
+    rtsp_resp_t resp;
+    if (rtsp(s, "SETUP", NULL, NULL, "application/x-apple-binary-plist", body, len, &resp) != 0) {
+        return -1;
+    }
+    bplist_reader_t r;
+    int64_t port = 0;
+    if (!bplist_reader_init(&r, resp.body, resp.body_len) ||
+        !bplist_get_int(&r, bplist_dict_get(&r, (int64_t)r.top, "eventPort"), &port)) {
+        AP_LOGE(TAG, "SETUP response without eventPort");
+        return -1;
+    }
+    *event_port = (uint16_t)port;
+    return 0;
+}
+
+static int open_event_channel(ap_sender_t *s, uint16_t port)
+{
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (ap_conn_open(&s->events, s->remote_ip, port, 2000) == 0) {
+            uint8_t out_key[32], in_key[32];
+            /* Directions are swapped relative to the control channel: we
+             * write with the "Read" key (see pyatv airplayv2.setup_channel). */
+            ap_hkdf_sha512("Events-Salt", "Events-Read-Encryption-Key", s->srp_key, 64, out_key);
+            ap_hkdf_sha512("Events-Salt", "Events-Write-Encryption-Key", s->srp_key, 64, in_key);
+            ap_conn_enable_encryption(&s->events, out_key, in_key);
+            AP_LOGI(TAG, "event channel open on port %u", port);
+            return 0;
+        }
+        usleep(500 * 1000);
+    }
+    AP_LOGE(TAG, "event channel connect failed");
+    return -1;
+}
+
+static int setup_stream(ap_sender_t *s)
+{
+    uint8_t body[1024];
+    bplist_writer_t w;
+    bplist_dict_builder_t st = {0}, root = {0};
+
+    ap_random(s->shk, sizeof(s->shk));
+    s->audio_counter = 0;
+
+    bplist_writer_init(&w, body, sizeof(body));
+    bplist_dict_put(&w, &st, "audioFormat", bplist_add_int(&w, 0x800)); /* PCM 44100/16/2 */
+    bplist_dict_put(&w, &st, "audioMode", bplist_add_string(&w, "default"));
+    bplist_dict_put(&w, &st, "controlPort", bplist_add_int(&w, s->control_port));
+    bplist_dict_put(&w, &st, "ct", bplist_add_int(&w, 1)); /* raw PCM */
+    bplist_dict_put(&w, &st, "isMedia", bplist_add_bool(&w, true));
+    bplist_dict_put(&w, &st, "latencyMax", bplist_add_int(&w, 88200));
+    bplist_dict_put(&w, &st, "latencyMin", bplist_add_int(&w, 11025));
+    bplist_dict_put(&w, &st, "shk", bplist_add_data(&w, s->shk, sizeof(s->shk)));
+    bplist_dict_put(&w, &st, "spf", bplist_add_int(&w, AP_SENDER_FRAMES_PER_PACKET));
+    bplist_dict_put(&w, &st, "sr", bplist_add_int(&w, AP_SENDER_SAMPLE_RATE));
+    bplist_dict_put(&w, &st, "type", bplist_add_int(&w, 0x60)); /* realtime */
+    bplist_dict_put(&w, &st, "supportsDynamicStreamID", bplist_add_bool(&w, false));
+    bplist_dict_put(&w, &st, "streamConnectionID", bplist_add_int(&w, s->session_id));
+    int stream = bplist_dict_add(&w, &st);
+    int streams = bplist_add_array(&w, &stream, 1);
+    bplist_dict_put(&w, &root, "streams", streams);
+    size_t len = bplist_finish(&w, bplist_dict_add(&w, &root));
+    if (len == 0) {
+        AP_LOGE(TAG, "stream SETUP plist too big");
+        return -1;
+    }
+
+    rtsp_resp_t resp;
+    if (rtsp(s, "SETUP", NULL, NULL, "application/x-apple-binary-plist", body, len, &resp) != 0) {
+        return -1;
+    }
+    bplist_reader_t r;
+    int64_t data_port = 0, control_port = 0;
+    if (!bplist_reader_init(&r, resp.body, resp.body_len)) {
+        AP_LOGE(TAG, "stream SETUP: bad plist");
+        return -1;
+    }
+    int64_t first = bplist_array_get(&r, bplist_dict_get(&r, (int64_t)r.top, "streams"), 0);
+    if (!bplist_get_int(&r, bplist_dict_get(&r, first, "dataPort"), &data_port) ||
+        !bplist_get_int(&r, bplist_dict_get(&r, first, "controlPort"), &control_port)) {
+        AP_LOGE(TAG, "stream SETUP: missing ports");
+        return -1;
+    }
+    s->remote_data_port = (uint16_t)data_port;
+    s->remote_control_port = (uint16_t)control_port;
+    AP_LOGI(TAG, "stream ready: data port %u, control port %u", s->remote_data_port,
+            s->remote_control_port);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- service */
+
+static void handle_timing(ap_sender_t *s)
+{
+    uint8_t req[128];
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    ssize_t n = recvfrom(s->timing_fd, req, sizeof(req), 0, (struct sockaddr *)&from, &flen);
+    if (n < 32) {
+        return;
+    }
+    uint64_t now = ntp_now();
+    uint8_t resp[32] = {0};
+    resp[0] = req[0];
+    resp[1] = 0x53 | 0x80;
+    put_be16(resp + 2, 7);
+    /* reference time = their send time */
+    memcpy(resp + 8, req + 24, 8);
+    put_be32(resp + 16, (uint32_t)(now >> 32));
+    put_be32(resp + 20, (uint32_t)now);
+    put_be32(resp + 24, (uint32_t)(now >> 32));
+    put_be32(resp + 28, (uint32_t)now);
+    sendto(s->timing_fd, resp, sizeof(resp), 0, (struct sockaddr *)&from, flen);
+}
+
+static void handle_control(ap_sender_t *s)
+{
+    uint8_t req[64];
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    ssize_t n = recvfrom(s->control_fd, req, sizeof(req), 0, (struct sockaddr *)&from, &flen);
+    if (n < 8 || (req[1] & 0x7F) != 0x55) {
+        return;
+    }
+    uint16_t lost = get_be16(req + 4);
+    uint16_t count = get_be16(req + 6);
+    AP_LOGD(TAG, "retransmit request: %u (+%u)", lost, count);
+    for (uint16_t i = 0; i < count && i < 64; i++) {
+        uint16_t seq = (uint16_t)(lost + i);
+        backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
+        if (!e->valid || e->seq != seq) {
+            continue;
+        }
+        uint8_t pkt[4 + PACKET_BYTES];
+        pkt[0] = 0x80;
+        pkt[1] = 0xD6;
+        memcpy(pkt + 2, e->data + 2, 2);
+        memcpy(pkt + 4, e->data, e->len);
+        sendto(s->control_fd, pkt, 4 + e->len, 0, (struct sockaddr *)&from, flen);
+    }
+}
+
+static void handle_events(ap_sender_t *s)
+{
+    ap_msg_t msg;
+    int rc;
+    while ((rc = ap_conn_read_message(&s->events, s->event_buf, sizeof(s->event_buf), &msg, 0)) ==
+           0) {
+        AP_LOGD(TAG, "event: %s", msg.start_line);
+        char reply[256];
+        int n = snprintf(reply, sizeof(reply),
+                         "RTSP/1.0 200 OK\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n");
+        char cseq[16];
+        if (ap_msg_header(&msg, "CSeq", cseq, sizeof(cseq))) {
+            n += snprintf(reply + n, sizeof(reply) - (size_t)n, "CSeq: %s\r\n", cseq);
+        }
+        n += snprintf(reply + n, sizeof(reply) - (size_t)n, "\r\n");
+        ap_conn_send(&s->events, reply, (size_t)n);
+    }
+    if (rc < 0) {
+        /* Closed or broken: stop watching it so select() does not spin. */
+        AP_LOGW(TAG, "event channel closed");
+        ap_conn_close(&s->events);
+    }
+}
+
+/* Serve timing, control and event sockets for up to timeout_ms. */
+static void service_aux(ap_sender_t *s, int timeout_ms)
+{
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int maxfd = -1;
+    int fds[3] = {s->timing_fd, s->control_fd, s->events.fd};
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] >= 0) {
+            FD_SET(fds[i], &rfds);
+            if (fds[i] > maxfd) {
+                maxfd = fds[i];
+            }
+        }
+    }
+    if (maxfd < 0) {
+        usleep((useconds_t)timeout_ms * 1000);
+        return;
+    }
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    if (select(maxfd + 1, &rfds, NULL, NULL, &tv) <= 0) {
+        return;
+    }
+    if (s->timing_fd >= 0 && FD_ISSET(s->timing_fd, &rfds)) {
+        handle_timing(s);
+    }
+    if (s->control_fd >= 0 && FD_ISSET(s->control_fd, &rfds)) {
+        handle_control(s);
+    }
+    if (s->events.fd >= 0 && FD_ISSET(s->events.fd, &rfds)) {
+        handle_events(s);
+    }
+}
+
+static void send_sync(ap_sender_t *s)
+{
+    uint8_t pkt[20];
+    uint64_t ntp = ts2ntp(s->head_ts, AP_SENDER_SAMPLE_RATE);
+    uint32_t now = rtptime(s);
+    pkt[0] = s->first_sync ? 0x90 : 0x80;
+    pkt[1] = 0xD4;
+    put_be16(pkt + 2, 0x0007);
+    put_be32(pkt + 4, now - LATENCY_FRAMES);
+    put_be32(pkt + 8, (uint32_t)(ntp >> 32));
+    put_be32(pkt + 12, (uint32_t)ntp);
+    put_be32(pkt + 16, now);
+    s->first_sync = false;
+    udp_send_to(s->control_fd, s->remote_ip, s->remote_control_port, pkt, sizeof(pkt));
+}
+
+/* Wait until deadline_us servicing sockets and periodic tasks. */
+static int service_until(ap_sender_t *s, int64_t deadline_us)
+{
+    for (;;) {
+        int64_t now = ap_now_us();
+
+        if (s->remote_control_port && now >= s->next_sync_us) {
+            send_sync(s);
+            s->next_sync_us = now + 1000000;
+        }
+        if (now >= s->next_feedback_us) {
+            s->next_feedback_us = now + 2000000;
+            if (rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL) != 0) {
+                AP_LOGW(TAG, "feedback failed");
+                return -1;
+            }
+            now = ap_now_us();
+        }
+
+        int64_t wait = deadline_us - now;
+        if (wait < 0) {
+            wait = 0;
+        }
+        int64_t until_sync = s->next_sync_us - now;
+        if (s->remote_control_port && until_sync < wait) {
+            wait = until_sync < 0 ? 0 : until_sync;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        int maxfd = -1;
+#define ADD(fd)                       \
+    if ((fd) >= 0) {                  \
+        FD_SET((fd), &rfds);          \
+        if ((fd) > maxfd) maxfd = (fd); \
+    }
+        ADD(s->timing_fd);
+        ADD(s->control_fd);
+        ADD(s->events.fd);
+        ADD(s->rtsp.fd);
+#undef ADD
+        struct timeval tv = {(time_t)(wait / 1000000), (int)(wait % 1000000)};
+        int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        if (rc < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (rc > 0) {
+            if (s->timing_fd >= 0 && FD_ISSET(s->timing_fd, &rfds)) {
+                handle_timing(s);
+            }
+            if (s->control_fd >= 0 && FD_ISSET(s->control_fd, &rfds)) {
+                handle_control(s);
+            }
+            if (s->events.fd >= 0 && FD_ISSET(s->events.fd, &rfds)) {
+                handle_events(s);
+            }
+            if (s->rtsp.fd >= 0 && FD_ISSET(s->rtsp.fd, &rfds)) {
+                /* Unsolicited data on the control connection usually means it
+                 * was closed by the receiver. */
+                ap_msg_t msg;
+                int r = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0);
+                if (r < 0) {
+                    AP_LOGE(TAG, "receiver closed the connection");
+                    return -1;
+                }
+            }
+        }
+        if (ap_now_us() >= deadline_us) {
+            return 0;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- audio */
+
+static int send_packet(ap_sender_t *s, const int16_t *frames)
+{
+    uint8_t pkt[PACKET_BYTES];
+    uint8_t pcm[PCM_BYTES];
+
+    /* AirPlay PCM is big-endian. */
+    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+        uint16_t v = (uint16_t)frames[i];
+        pcm[2 * i] = (uint8_t)(v >> 8);
+        pcm[2 * i + 1] = (uint8_t)v;
+    }
+
+    pkt[0] = 0x80;
+    pkt[1] = s->first_packet ? 0xE0 : 0x60;
+    put_be16(pkt + 2, s->rtpseq);
+    put_be32(pkt + 4, rtptime(s));
+    put_be32(pkt + 8, s->session_id);
+
+    uint8_t nonce[12];
+    ap_nonce_counter(s->audio_counter, nonce);
+    if (ap_chachapoly_encrypt(s->shk, nonce, pkt + 4, 8, pcm, PCM_BYTES, pkt + RTP_HEADER,
+                              pkt + RTP_HEADER + PCM_BYTES) != 0) {
+        return -1;
+    }
+    memcpy(pkt + RTP_HEADER + PCM_BYTES + 16, nonce + 4, 8);
+    s->audio_counter++;
+
+    udp_send_to(s->data_fd, s->remote_ip, s->remote_data_port, pkt, sizeof(pkt));
+
+    backlog_entry_t *e = &s->backlog[s->rtpseq % AP_SENDER_BACKLOG];
+    e->seq = s->rtpseq;
+    e->valid = true;
+    e->len = sizeof(pkt);
+    memcpy(e->data, pkt, sizeof(pkt));
+
+    s->first_packet = false;
+    s->rtpseq++;
+    s->head_ts += AP_SENDER_FRAMES_PER_PACKET;
+    s->frames_sent += AP_SENDER_FRAMES_PER_PACKET;
+    return 0;
+}
+
+/* Send one packet when its time has come (pacing at real time). */
+static int paced_send(ap_sender_t *s, const int16_t *frames)
+{
+    if (s->stream_start_us == 0) {
+        s->stream_start_us = ap_now_us();
+    }
+    int64_t due = s->stream_start_us +
+                  (int64_t)(s->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+    if (service_until(s, due) != 0) {
+        return -1;
+    }
+    return send_packet(s, frames);
+}
+
+/* ---------------------------------------------------------------- API */
+
+ap_sender_t *ap_sender_create(const ap_sender_config_t *config)
+{
+    ap_sender_t *s = calloc(1, sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    s->backlog = calloc(AP_SENDER_BACKLOG, sizeof(backlog_entry_t));
+    if (!s->backlog) {
+        free(s);
+        return NULL;
+    }
+    snprintf(s->name, sizeof(s->name), "%s", config && config->name ? config->name : "Vyknoll");
+    snprintf(s->device_id, sizeof(s->device_id), "%s",
+             config && config->device_id ? config->device_id : "AA:BB:CC:DD:EE:FF");
+    s->rtsp.fd = -1;
+    s->events.fd = -1;
+    s->timing_fd = s->control_fd = s->data_fd = -1;
+    return s;
+}
+
+void ap_sender_destroy(ap_sender_t *s)
+{
+    if (!s) {
+        return;
+    }
+    ap_sender_disconnect(s);
+    free(s->backlog);
+    memset(s, 0, sizeof(*s));
+    free(s);
+}
+
+int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
+{
+    ap_sender_disconnect(s);
+    snprintf(s->remote_ip, sizeof(s->remote_ip), "%s", ip);
+
+    uint8_t rnd[16];
+    ap_random(rnd, sizeof(rnd));
+    memcpy(&s->session_id, rnd, 4);
+    memcpy(&s->active_remote, rnd + 4, 4);
+    snprintf(s->dacp_id, sizeof(s->dacp_id), "%02X%02X%02X%02X%02X%02X%02X%02X", rnd[8], rnd[9],
+             rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]);
+    s->cseq = 0;
+
+    if (ap_conn_open(&s->rtsp, ip, port, 3000) != 0) {
+        AP_LOGE(TAG, "connect to %s:%u failed", ip, port);
+        return -1;
+    }
+    ap_conn_local_ip(&s->rtsp, s->local_ip, sizeof(s->local_ip));
+
+    s->timing_fd = udp_bind(&s->timing_port);
+    s->control_fd = udp_bind(&s->control_port);
+    uint16_t unused;
+    s->data_fd = udp_bind(&unused);
+    if (s->timing_fd < 0 || s->control_fd < 0 || s->data_fd < 0) {
+        AP_LOGE(TAG, "UDP sockets failed");
+        goto fail;
+    }
+
+    if (pair_transient(s) != 0) {
+        goto fail;
+    }
+    uint16_t event_port;
+    if (setup_session(s, &event_port) != 0 || open_event_channel(s, event_port) != 0 ||
+        setup_stream(s) != 0) {
+        goto fail;
+    }
+
+    /* Fresh RTP clock (pyatv StreamContext.reset). */
+    uint16_t seq;
+    ap_random(&seq, sizeof(seq));
+    s->rtpseq = seq;
+    s->start_ts = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    s->head_ts = s->start_ts;
+    s->first_packet = true;
+    s->first_sync = true;
+    s->frames_sent = 0;
+    s->stream_start_us = 0;
+    s->pending_frames = 0;
+    for (int i = 0; i < AP_SENDER_BACKLOG; i++) {
+        s->backlog[i].valid = false;
+    }
+
+    if (rtsp(s, "RECORD", NULL, NULL, NULL, NULL, 0, NULL) != 0) {
+        goto fail;
+    }
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "Range: npt=0-\r\nSession: 0\r\nRTP-Info: seq=%u;rtptime=%u\r\n",
+             s->rtpseq, (unsigned)rtptime(s));
+    if (rtsp(s, "FLUSH", NULL, hdr, NULL, NULL, 0, NULL) != 0) {
+        goto fail;
+    }
+    s->next_sync_us = 0;
+    s->next_feedback_us = ap_now_us() + 2000000;
+    s->connected = true;
+    AP_LOGI(TAG, "streaming session with %s established", ip);
+    return 0;
+
+fail:
+    ap_sender_disconnect(s);
+    return -1;
+}
+
+int ap_sender_set_volume(ap_sender_t *s, float db)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    char body[32];
+    int n = snprintf(body, sizeof(body), "volume: %.2f", (double)db);
+    return rtsp(s, "SET_PARAMETER", NULL, NULL, "text/parameters", (const uint8_t *)body,
+                (size_t)n, NULL);
+}
+
+int ap_sender_set_volume_pct(ap_sender_t *s, float pct)
+{
+    if (pct <= 0.0f) {
+        return ap_sender_set_volume(s, -144.0f);
+    }
+    if (pct > 100.0f) {
+        pct = 100.0f;
+    }
+    return ap_sender_set_volume(s, -30.0f + 30.0f * pct / 100.0f);
+}
+
+int ap_sender_write(ap_sender_t *s, const int16_t *pcm, size_t frames)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    while (frames > 0) {
+        size_t take = AP_SENDER_FRAMES_PER_PACKET - s->pending_frames;
+        if (take > frames) {
+            take = frames;
+        }
+        memcpy(s->pending + s->pending_frames * 2, pcm, take * 4);
+        s->pending_frames += take;
+        pcm += take * 2;
+        frames -= take;
+        if (s->pending_frames == AP_SENDER_FRAMES_PER_PACKET) {
+            s->pending_frames = 0;
+            if (paced_send(s, s->pending) != 0) {
+                s->connected = false;
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+int ap_sender_drain(ap_sender_t *s)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    if (s->pending_frames) {
+        size_t rest = AP_SENDER_FRAMES_PER_PACKET - s->pending_frames;
+        if (ap_sender_write(s, silence, rest) != 0) {
+            return -1;
+        }
+    }
+    for (uint32_t sent = 0; sent < LATENCY_FRAMES; sent += AP_SENDER_FRAMES_PER_PACKET) {
+        if (ap_sender_write(s, silence, AP_SENDER_FRAMES_PER_PACKET) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int ap_sender_idle(ap_sender_t *s, int ms)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    return service_until(s, ap_now_us() + (int64_t)ms * 1000);
+}
+
+void ap_sender_disconnect(ap_sender_t *s)
+{
+    if (s->connected) {
+        rtsp(s, "TEARDOWN", NULL, "Session: 0\r\n", NULL, NULL, 0, NULL);
+    }
+    s->connected = false;
+    ap_conn_close(&s->events);
+    ap_conn_close(&s->rtsp);
+    if (s->timing_fd >= 0) close(s->timing_fd);
+    if (s->control_fd >= 0) close(s->control_fd);
+    if (s->data_fd >= 0) close(s->data_fd);
+    s->timing_fd = s->control_fd = s->data_fd = -1;
+    s->remote_control_port = 0;
+    memset(s->srp_key, 0, sizeof(s->srp_key));
+}
