@@ -1,11 +1,12 @@
-// Vyknoll spike: join Wi-Fi, then play a short test tone to one AirPlay
-// receiver (CONFIG_VYKNOLL_TEST_RECEIVER_IP) with the airplay_sender component.
+// Vyknoll spike: join Wi-Fi, list AirPlay receivers found over mDNS, and
+// optionally play a short test tone to one (CONFIG_VYKNOLL_TEST_RECEIVER).
 // Set Wi-Fi and receiver with `pio run -t menuconfig` -> Vyknoll.
 
 #include <cmath>
 #include <cstring>
 
 #include "airplay_sender.h"
+#include "receivers.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -63,16 +64,28 @@ static void tone_task(void *)
 {
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED, pdFALSE, pdTRUE, portMAX_DELAY);
 
-    const char *ip = CONFIG_VYKNOLL_TEST_RECEIVER_IP;
-    if (ip[0] == '\0') {
-        ESP_LOGW(TAG, "no test receiver IP configured; nothing to play");
+    receivers_init();
+    static Receiver found[24];
+    size_t count = receivers_scan(found, 24, 3000);
+    ESP_LOGI(TAG, "found %u AirPlay receivers", (unsigned)count);
+    for (size_t i = 0; i < count; i++) {
+        ESP_LOGI(TAG, "  %-24s %-15s :%u %-20s %s", found[i].name, found[i].ip, found[i].port,
+                 found[i].model, found[i].playable ? "" : "(pairing required)");
+    }
+
+    const char *wanted = CONFIG_VYKNOLL_TEST_RECEIVER;
+    if (wanted[0] == '\0') {
+        ESP_LOGI(TAG, "no test receiver configured; staying silent");
         vTaskDelete(nullptr);
         return;
     }
+    const Receiver *rx = receivers_find(found, count, wanted);
+    const char *ip = rx ? rx->ip : wanted;
+    uint16_t port = rx ? rx->port : 7000;
 
     ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:4B:4E:4C"};
     ap_sender_t *sender = ap_sender_create(&cfg);
-    if (!sender || ap_sender_connect(sender, ip, 7000) != 0) {
+    if (!sender || ap_sender_connect(sender, ip, port) != 0) {
         ESP_LOGE(TAG, "AirPlay connect to %s failed", ip);
         ap_sender_destroy(sender);
         vTaskDelete(nullptr);

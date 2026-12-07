@@ -8,10 +8,12 @@ config VYKNOLL_WIFI_PASSWORD
     string "Wi-Fi password"
     default ""
 
-config VYKNOLL_TEST_RECEIVER_IP
-    string "AirPlay receiver IP for the test tone (spike)"
+config VYKNOLL_TEST_RECEIVER
+    string "Receiver for the boot test tone (name or IP, empty = silent)"
     default ""
     help
-        Until mDNS discovery exists, the spike plays a tone to this address.
+        If set, a 3 s test tone plays on this AirPlay receiver at every boot.
+        Leave empty normally: flashing and opening the serial monitor reset
+        the board.
 
 endmenu
