@@ -13,6 +13,7 @@
 #include "lwip/inet.h"
 #include "nvs.h"
 #include "mdns.h"
+#include "settings.h"
 
 static const char *TAG = "receivers";
 
@@ -178,6 +179,18 @@ bool receivers_refresh(uint32_t timeout_ms)
     static SemaphoreHandle_t scan_lock = xSemaphoreCreateMutex();
     xSemaphoreTake(scan_lock, portMAX_DELAY);
     size_t n = receivers_scan(found, 24, timeout_ms);
+    // A selected room is never aged out: while music streams, mDNS answers
+    // get lost now and then (the Wi-Fi queue is busy), and the picker must
+    // keep showing the rooms that are on, or they could not be turned off.
+    std::vector<std::string> selected = settings_rooms();
+    auto is_selected = [&](const char *name) {
+        for (const auto &r : selected) {
+            if (strcasecmp(r.c_str(), name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
     bool changed = false;
     xSemaphoreTake(s_cache_lock, portMAX_DELAY);
     if (n > 0) { // an empty scan (no network) says nothing about the speakers
@@ -189,7 +202,7 @@ bool receivers_refresh(uint32_t timeout_ms)
                     changed = true;
                 }
                 s_known[i].misses = 0;
-            } else if (++s_known[i].misses >= MAX_MISSES) {
+            } else if (++s_known[i].misses >= MAX_MISSES && !is_selected(s_known[i].rx.name)) {
                 ESP_LOGI(TAG, "%s is gone", s_known[i].rx.name);
                 memmove(&s_known[i], &s_known[i + 1], (s_known_count - i - 1) * sizeof(Known));
                 s_known_count--;
