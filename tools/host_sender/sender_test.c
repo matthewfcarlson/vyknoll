@@ -5,11 +5,19 @@
  *
  *   cmake --build build/host_sender && build/host_sender/ap_sender_test
  *
- * Checks: packets arrive in order; a burst shorter than the queue loses
- * nothing; a longer one drops exactly the oldest packets (counted); one
- * member stuck does not delay the other; a resend asked for during a burst
- * goes out after it; the loop never stalls and the stream clock is never
- * skipped. */
+ * Transmit queue checks: packets arrive in order; a burst shorter than the
+ * queue loses nothing; a longer one drops exactly the oldest packets
+ * (counted); one member stuck does not delay the other; a resend asked for
+ * during a burst goes out after it; the loop never stalls and the stream
+ * clock is never skipped.
+ *
+ * Keep-alive checks (RTSP POST /feedback over TCP, answered by a fake
+ * receiver): with the Wi-Fi queue saturated by audio, the requests still get
+ * out (lwIP only retries a TCP segment the driver refused on the next write
+ * or at a backed-off retransmit, so the sender has to leave room for it);
+ * answers held back for 12 s while sends are refused do not lose the member;
+ * a receiver that goes silent is still dropped after about 10 s.
+ * AP_TEST_QUICK=1 skips these (they take about 45 s). */
 
 #include <errno.h>
 #include <stdbool.h>
@@ -20,9 +28,14 @@
 
 static ssize_t fake_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *to, socklen_t tolen);
+static ssize_t fake_tcp_send(int fd, const void *buf, size_t len, int flags);
 #define AP_SENDTO fake_sendto
+#define AP_TCP_SEND fake_tcp_send
 
 #include "airplay_sender.c"
+#define TAG ap_conn_tag
+#include "ap_conn.c"
+#undef TAG
 
 int ap_host_debug;
 
@@ -50,9 +63,121 @@ static int s_rate_per_s;
 static double s_tokens;
 static int64_t s_tokens_us;
 
+/* A shared driver for the keep-alive tests: the UDP sockets in s_shared
+ * drain s_shared_rate packets a second between them (a few packets of
+ * queue), and TCP goes through the same queue. As in lwIP, a TCP segment the
+ * driver refuses is kept and only tried again on the next write or at a
+ * retransmit timeout (1.5 s, doubling). The rule for TCP is deterministic:
+ * a segment gets a slot only if no UDP send was tried on the shared queue
+ * in the last 1/rate seconds (otherwise the sender's 2 ms retries took the
+ * slot first). */
+static int s_shared[8];
+static int s_nshared;
+static int s_shared_rate;
+static double s_sh_tokens;
+static int64_t s_sh_tokens_us, s_sh_last_udp_us;
+
+typedef struct {
+    int fd;
+    uint8_t held[16384];
+    size_t held_len;
+    int64_t retry_us, rto_us;
+    unsigned refused, through;
+} tcp_hold_t;
+static tcp_hold_t s_tcp[2];
+static int s_ntcp;
+
+static bool shared_fd(int fd)
+{
+    for (int i = 0; i < s_nshared; i++) {
+        if (s_shared[i] == fd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tcp_slot(void)
+{
+    return ap_now_us() - s_sh_last_udp_us >= 1000000 / s_shared_rate;
+}
+
+static void tcp_release(tcp_hold_t *t)
+{
+    if (t->held_len && send(t->fd, t->held, t->held_len, 0) == (ssize_t)t->held_len) {
+        t->through++;
+    }
+    t->held_len = 0;
+    t->rto_us = 0;
+}
+
+/* lwIP's retransmit timer: held bytes are tried again after 1.5 s, 3 s... */
+static void tcp_pump(void)
+{
+    int64_t now = ap_now_us();
+    for (int i = 0; i < s_ntcp; i++) {
+        tcp_hold_t *t = &s_tcp[i];
+        if (t->held_len && now >= t->retry_us) {
+            if (tcp_slot()) {
+                tcp_release(t);
+            } else {
+                t->refused++;
+                t->rto_us *= 2;
+                t->retry_us = now + t->rto_us;
+            }
+        }
+    }
+}
+
+static ssize_t fake_tcp_send(int fd, const void *buf, size_t len, int flags)
+{
+    tcp_hold_t *t = NULL;
+    for (int i = 0; i < s_ntcp; i++) {
+        if (s_tcp[i].fd == fd) {
+            t = &s_tcp[i];
+        }
+    }
+    if (!t || !s_shared_rate) {
+        return send(fd, buf, len, flags);
+    }
+    /* lwIP takes the bytes into its send buffer whatever the driver does. */
+    if (t->held_len + len > sizeof(t->held)) {
+        errno = EAGAIN; /* the send buffer is full: lwIP would block */
+        return -1;
+    }
+    memcpy(t->held + t->held_len, buf, len);
+    t->held_len += len;
+    if (tcp_slot()) {
+        tcp_release(t);
+    } else {
+        t->refused++;
+        if (!t->rto_us) {
+            t->rto_us = 1500000;
+            t->retry_us = ap_now_us() + t->rto_us;
+        }
+    }
+    return (ssize_t)len;
+}
+
 static ssize_t fake_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *to, socklen_t tolen)
 {
+    if (s_shared_rate && shared_fd(fd)) {
+        int64_t us = ap_now_us();
+        tcp_pump();
+        s_sh_last_udp_us = us;
+        s_sh_tokens += (double)(us - s_sh_tokens_us) * s_shared_rate / 1e6;
+        s_sh_tokens_us = us;
+        if (s_sh_tokens > 4) {
+            s_sh_tokens = 4;
+        }
+        if (s_sh_tokens < 1) {
+            s_refused++;
+            errno = ENOMEM;
+            return -1;
+        }
+        s_sh_tokens -= 1;
+    }
     if (fd == s_rate_fd) {
         int64_t us = ap_now_us();
         s_tokens += (double)(us - s_tokens_us) * s_rate_per_s / 1e6;
@@ -426,11 +551,309 @@ static void saturated_test(void)
     free_member(s, &rx);
 }
 
-int main(void)
+/* ------------------------------------------------------------ keep-alive */
+
+/* A fake receiver's RTSP side: reads requests on the sender's RTSP
+ * connection and answers them, or holds the answers back. */
+typedef struct {
+    int listen_fd, fd;
+    char buf[8192];
+    size_t len;
+    unsigned requests, answered;
+    int pending[64]; /* CSeqs not answered yet */
+    int npending;
+    int64_t hold_from_ms, hold_to_ms; /* answers held back in this window */
+    bool dead;                        /* never answers */
+    int64_t last_request_ms, max_request_gap_ms; /* between requests reaching it */
+    bool timing;                      /* sends a timing request every second */
+    int64_t next_timing_ms;
+    int timing_fd;
+} rtsp_rx_t;
+
+static void rtsp_member(ap_sender_t *s, rtsp_rx_t *r)
 {
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    r->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (r->listen_fd < 0 || bind(r->listen_fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+        listen(r->listen_fd, 1) != 0) {
+        perror("listen");
+        exit(2);
+    }
+    socklen_t l = sizeof(a);
+    getsockname(r->listen_fd, (struct sockaddr *)&a, &l);
+    if (ap_conn_open(&s->rtsp, "127.0.0.1", ntohs(a.sin_port), 1000) != 0) {
+        printf("FAIL: RTSP connect\n");
+        exit(2);
+    }
+    r->fd = accept(r->listen_fd, NULL, NULL);
+    r->timing_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    s_tcp[s_ntcp++] = (tcp_hold_t){.fd = s->rtsp.fd};
+    s->next_feedback_us = ap_now_us() + 2000000; /* as after ap_sender_connect */
+}
+
+static void rtsp_serve(rtsp_rx_t *r, ap_sender_t *s)
+{
+    int64_t now = elapsed_ms();
+    if (r->timing && now >= r->next_timing_ms) {
+        uint8_t req[32] = {0x80, 0xD2, 0, 7};
+        struct sockaddr_in to = {0};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(s->timing_port);
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sendto(r->timing_fd, req, sizeof(req), 0, (struct sockaddr *)&to, sizeof(to));
+        r->next_timing_ms = now + 1000;
+    }
+    uint8_t junk[64];
+    while (recv(r->timing_fd, junk, sizeof(junk), MSG_DONTWAIT) > 0) {
+    }
+    ssize_t n;
+    while ((n = recv(r->fd, r->buf + r->len, sizeof(r->buf) - 1 - r->len, MSG_DONTWAIT)) > 0) {
+        r->len += (size_t)n;
+    }
+    for (;;) {
+        r->buf[r->len] = 0;
+        char *end = strstr(r->buf, "\r\n\r\n");
+        if (!end) {
+            break;
+        }
+        size_t hdr = (size_t)(end - r->buf) + 4;
+        char *cl = strstr(r->buf, "Content-Length:");
+        size_t body = cl && cl < end ? (size_t)atoi(cl + 15) : 0;
+        if (r->len < hdr + body) {
+            break;
+        }
+        char *cs = strstr(r->buf, "CSeq:");
+        int cseq = cs && cs < end ? atoi(cs + 5) : -1;
+        memmove(r->buf, r->buf + hdr + body, r->len - hdr - body);
+        r->len -= hdr + body;
+        if (r->requests && now - r->last_request_ms > r->max_request_gap_ms) {
+            r->max_request_gap_ms = now - r->last_request_ms;
+        }
+        r->last_request_ms = now;
+        r->requests++;
+        if (r->npending < 64) {
+            r->pending[r->npending++] = cseq;
+        }
+    }
+    bool hold = r->dead || (now >= r->hold_from_ms && now < r->hold_to_ms);
+    for (int i = 0; !hold && i < r->npending; i++) {
+        char out[128];
+        int len = snprintf(out, sizeof(out),
+                           "RTSP/1.0 200 OK\r\nCSeq: %d\r\nContent-Length: 0\r\n\r\n",
+                           r->pending[i]);
+        if (send(r->fd, out, (size_t)len, 0) == len) {
+            r->answered++;
+        }
+    }
+    if (!hold) {
+        r->npending = 0;
+    }
+}
+
+/* Streams to n members until `ms` or until one is dropped. Returns the time
+ * of the first drop (ms), or -1. */
+static int64_t keepalive_run(ap_sender_t **g, rx_t *rx, rtsp_rx_t *rr, size_t n, int64_t ms)
+{
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    while (elapsed_ms() < ms) {
+        int live = ap_group_write(g, n, silence, AP_SENDER_FRAMES_PER_PACKET);
+        for (size_t i = 0; i < n; i++) {
+            drain(&rx[i]);
+            rtsp_serve(&rr[i], g[i]);
+        }
+        tcp_pump();
+        if (live != (int)n) {
+            return elapsed_ms();
+        }
+    }
+    return -1;
+}
+
+static void keepalive_setup(ap_sender_t **g, rx_t *rx, rtsp_rx_t *rr, size_t n)
+{
+    s_nblocks = 0;
+    s_ntcp = 0;
+    s_nshared = 0;
+    s_shared_rate = 0;
+    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    for (size_t i = 0; i < n; i++) {
+        g[i] = member(&rx[i]);
+        reset_stream(g[i], start, 0);
+        rtsp_member(g[i], &rr[i]);
+    }
+    s_t0 = ap_now_us();
+}
+
+static void keepalive_free(ap_sender_t **g, rx_t *rx, rtsp_rx_t *rr, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        free_member(g[i], &rx[i]);
+        close(rr[i].fd);
+        close(rr[i].listen_fd);
+        close(rr[i].timing_fd);
+    }
+    s_ntcp = 0;
+    s_nshared = 0;
+    s_shared_rate = 0;
+}
+
+/* Two members on a Wi-Fi queue that takes 100 packets/s (they need 250) for
+ * 14 s: a UDP send that finds the queue full is retried within 2 ms, so a
+ * TCP segment only gets out if the sender leaves room for it. The
+ * keep-alives must keep reaching the receivers. */
+static void priority_test(void)
+{
+    printf("-- keep-alive through a saturated queue, two members\n");
+    rx_t rx[2] = {0};
+    rtsp_rx_t rr[2] = {0};
+    ap_sender_t *g[2];
+    keepalive_setup(g, rx, rr, 2);
+    for (int i = 0; i < 2; i++) {
+        s_shared[s_nshared++] = g[i]->data_fd;
+        s_shared[s_nshared++] = g[i]->control_fd;
+        rr[i].timing = true;
+    }
+    s_sh_tokens = 0;
+    s_sh_tokens_us = ap_now_us();
+    s_shared_rate = 100;
+    int64_t dropped = keepalive_run(g, rx, rr, 2, 14000);
+    for (int i = 0; i < 2; i++) {
+        printf("member %c: %u requests reached the receiver (longest gap %lld ms), %u answered, "
+               "TCP refused %u times; %u packets received, %u dropped\n",
+               'A' + i, rr[i].requests, (long long)rr[i].max_request_gap_ms, rr[i].answered,
+               s_tcp[i].refused, rx[i].got, (unsigned)g[i]->st_txq_drop);
+    }
+    CHECK(dropped < 0, "a member was dropped at %lld ms\n", (long long)dropped);
+    for (int i = 0; i < 2; i++) {
+        CHECK(rr[i].requests >= 5, "member %c: only %u keep-alives got out in 14 s\n", 'A' + i,
+              rr[i].requests);
+        CHECK(rr[i].max_request_gap_ms < 4500, "member %c: %lld ms without a keep-alive\n",
+              'A' + i, (long long)rr[i].max_request_gap_ms);
+        CHECK(s_tcp[i].refused <= 1, "member %c: %u keep-alive writes found no room\n", 'A' + i,
+              s_tcp[i].refused);
+    }
+    /* The members take turns at the queue: neither is starved. */
+    CHECK(rx[0].got * 2 > rx[1].got && rx[1].got * 2 > rx[0].got,
+          "unfair share: %u and %u packets\n", rx[0].got, rx[1].got);
+    keepalive_free(g, rx, rr, 2);
+}
+
+/* Every UDP send refused for 12 s, and the receiver's answers held back as
+ * long (the request stuck in lwIP, or the receiver slow). The receiver
+ * still sends timing requests: the member must survive. */
+static void withheld_test(void)
+{
+    printf("-- keep-alive answers held back for 12 s while sends are refused\n");
+    rx_t rx[1] = {0};
+    rtsp_rx_t rr[1] = {0};
+    ap_sender_t *g[1];
+    keepalive_setup(g, rx, rr, 1);
+    block(g[0]->data_fd, 1000, 13000);
+    block(g[0]->control_fd, 1000, 13000);
+    block(g[0]->timing_fd, 1000, 13000);
+    rr[0].timing = true;
+    rr[0].hold_from_ms = 1000;
+    rr[0].hold_to_ms = 13000;
+    int64_t dropped = keepalive_run(g, rx, rr, 1, 16000);
+    printf("%u requests, %u answered, dropped at %lld ms; %u packets received, %u dropped\n",
+           rr[0].requests, rr[0].answered, (long long)dropped, rx[0].got,
+           (unsigned)g[0]->st_txq_drop);
+    CHECK(dropped < 0, "the member was dropped at %lld ms\n", (long long)dropped);
+    CHECK(rr[0].answered >= 6, "only %u answers\n", rr[0].answered);
+    keepalive_free(g, rx, rr, 1);
+}
+
+/* A receiver that is gone: no answers, no timing requests, no congestion.
+ * It must still be dropped after about 10 s. */
+static void dead_test(void)
+{
+    printf("-- silent receiver\n");
+    rx_t rx[1] = {0};
+    rtsp_rx_t rr[1] = {0};
+    ap_sender_t *g[1];
+    keepalive_setup(g, rx, rr, 1);
+    rr[0].dead = true;
+    int64_t dropped = keepalive_run(g, rx, rr, 1, 16000);
+    printf("%u requests, dropped at %lld ms\n", rr[0].requests, (long long)dropped);
+    CHECK(dropped >= 9500 && dropped <= 13000, "dropped at %lld ms (expected about 10 s)\n",
+          (long long)dropped);
+    keepalive_free(g, rx, rr, 1);
+}
+
+/* ------------------------------------------------------------ ALAC */
+
+static uint32_t get_bits(const uint8_t *p, size_t *bit, int n)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++, (*bit)++) {
+        v = (v << 1) | ((p[*bit >> 3] >> (7 - (*bit & 7))) & 1);
+    }
+    return v;
+}
+
+/* Reads a verbatim frame back field by field. */
+static void alac_test(void)
+{
+    printf("-- ALAC verbatim frame\n");
+    int16_t pcm[AP_SENDER_FRAMES_PER_PACKET * 2];
+    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+        pcm[i] = (int16_t)(i * 7919 - 32768 + (i & 1) * 12345);
+    }
+    pcm[0] = -32768;
+    pcm[1] = 32767;
+    uint8_t out[PAYLOAD_MAX];
+    size_t len = alac_verbatim(pcm, out);
+    size_t bit = 0;
+    CHECK(len == 1412, "frame is %zu bytes\n", len);
+    CHECK(get_bits(out, &bit, 3) == 1, "not a CPE element\n");
+    CHECK(get_bits(out, &bit, 4) == 0, "instance\n");
+    CHECK(get_bits(out, &bit, 12) == 0, "unused bits\n");
+    CHECK(get_bits(out, &bit, 1) == 0, "partial frame flag\n");
+    CHECK(get_bits(out, &bit, 2) == 0, "bytes shifted\n");
+    CHECK(get_bits(out, &bit, 1) == 1, "escape flag\n");
+    int bad = 0;
+    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+        bad += (int16_t)get_bits(out, &bit, 16) != pcm[i];
+    }
+    CHECK(bad == 0, "%d samples differ\n", bad);
+    CHECK(get_bits(out, &bit, 3) == 7, "no END tag\n");
+    CHECK((bit + 7) / 8 == len, "%zu bits for %zu bytes\n", bit, len);
+}
+
+/* ap_sender_test --alac-dump in.raw out.bin: verbatim frames of 352 frames
+ * of s16le stereo, back to back, for comparing with another encoder. */
+static int alac_dump(const char *in, const char *out)
+{
+    FILE *fi = fopen(in, "rb"), *fo = fopen(out, "wb");
+    if (!fi || !fo) {
+        return 1;
+    }
+    int16_t pcm[AP_SENDER_FRAMES_PER_PACKET * 2];
+    uint8_t frame[PAYLOAD_MAX];
+    while (fread(pcm, 4, AP_SENDER_FRAMES_PER_PACKET, fi) == AP_SENDER_FRAMES_PER_PACKET) {
+        fwrite(frame, 1, alac_verbatim(pcm, frame), fo);
+    }
+    fclose(fi);
+    fclose(fo);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && strcmp(argv[1], "--alac-dump") == 0) {
+        return alac_dump(argv[2], argv[3]);
+    }
+    alac_test();
     bursts_test();
     catchup_test();
     saturated_test();
+    if (!getenv("AP_TEST_QUICK")) {
+        priority_test();
+        withheld_test();
+        dead_test();
+    }
     printf(s_failures ? "%d FAILED\n" : "all passed\n", s_failures);
     return s_failures ? 1 : 0;
 }

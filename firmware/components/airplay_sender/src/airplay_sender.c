@@ -30,8 +30,12 @@ static const char *TAG = "ap_sender";
  * two now and then on a busy 2.4 GHz channel) at the cost of a later start. */
 #define LATENCY_FRAMES (22050 + 2 * AP_SENDER_SAMPLE_RATE)
 #define PCM_BYTES (AP_SENDER_FRAMES_PER_PACKET * 4)
+/* A verbatim ALAC frame: 23 header bits, the samples, a 3-bit end tag,
+ * padded to a byte (see alac_verbatim). */
+#define ALAC_VERBATIM_BYTES ((23 + PCM_BYTES * 8 + 3 + 7) / 8)
+#define PAYLOAD_MAX ALAC_VERBATIM_BYTES
 #define RTP_HEADER 12
-#define PACKET_BYTES (RTP_HEADER + PCM_BYTES + 16 + 8)
+#define PACKET_BYTES (RTP_HEADER + PAYLOAD_MAX + 16 + 8)
 
 #ifndef AP_SENDER_BACKLOG
 #define AP_SENDER_BACKLOG 320 /* packets kept for resends: 2.5 s */
@@ -58,6 +62,60 @@ static const char *TAG = "ap_sender";
 
 #define RESP_CAP 8192
 #define NTP_EPOCH_OFFSET 0x83AA7E80ULL /* seconds from 1900 to 1970 */
+
+/* RTSP over a congested Wi-Fi queue.
+ *
+ * The keep-alive (POST /feedback) and the other RTSP requests go over TCP,
+ * through the same Wi-Fi transmit queue as the audio. When the driver
+ * refuses a TCP segment (ENOMEM), lwIP's tcp_output gives up quietly: send()
+ * has already returned success, the segment stays unsent, and lwIP tries it
+ * again only on the next write to the socket, on an incoming segment, or at
+ * the retransmit timeout (1.5 s, then doubling: ESP-IDF never calls
+ * tcp_txnow). Meanwhile our queued audio is retried every 2 ms and takes
+ * every slot the driver frees, so each of those few attempts finds the
+ * queue full, and the request never leaves: "no answer to feedback for
+ * 10 s".
+ *
+ * So before an RTSP write while the driver has been refusing sends, audio
+ * and resends stop for RTSP_QUIET_MS (every member: the queue is shared) to
+ * let the driver free a few buffers, and the write (which runs tcp_output
+ * at once) finds room. A keep-alive that goes unanswered while congested is
+ * followed by another sooner, since each write retries the stuck segment.
+ * Only a lock-free timestamp is shared, as connections are set up from
+ * other tasks while the player streams. */
+#define CONGESTED_MS 1000   /* a send refused this recently: congested */
+#define RTSP_QUIET_MS 20    /* audio held back before an RTSP write */
+#define FEEDBACK_US 2000000 /* keep-alive interval */
+#define FEEDBACK_RETRY_US 1000000 /* while one is unanswered and congested */
+#define MAX_OUTSTANDING 4   /* unanswered keep-alives before we stop adding */
+
+/* A member is lost when its receiver stops answering:
+ *  - no RTSP answer for 10 s of serviced time that was not congested, and
+ *    nothing else (timing or resend requests) heard for 10 s; or
+ *  - no answer for 30 s and nothing heard for 10 s; or
+ *  - no answer for 60 s at all.
+ * Serviced time: a caller that stalls (a slow track open) does not age the
+ * receiver, since its answers are only read when we service the sockets. */
+#define LIVE_SILENT_US 10000000LL
+#define LIVE_HEARD_US 10000000LL
+#define LIVE_DEAF_MAX_US 30000000LL
+#define LIVE_MAX_US 60000000LL
+#define LIVE_STEP_MAX_US 200000 /* longest gap between passes that counts */
+
+static volatile uint32_t s_refused_ms;    /* last send the driver refused (0: none) */
+static volatile uint32_t s_quiet_until_ms; /* audio held back until then */
+
+static uint32_t now_ms(void) { return (uint32_t)(ap_now_us() / 1000); }
+
+static void note_refused(void) { s_refused_ms = now_ms() | 1; }
+
+static bool congested(void)
+{
+    uint32_t r = s_refused_ms;
+    return r && (int32_t)(now_ms() - r) < CONGESTED_MS;
+}
+
+static bool tx_quiet(void) { return (int32_t)(s_quiet_until_ms - now_ms()) > 0; }
 
 typedef struct {
     uint16_t seq;
@@ -106,7 +164,13 @@ struct ap_sender {
      * would stall every room in a group); answers are read by the service
      * loop. Too many unanswered means the receiver is gone. */
     bool send_only;           /* request_() returns once the request is sent */
-    int feedback_unanswered;
+    bool quiet_granted;       /* periodic() already held audio back for it */
+    int outstanding;          /* requests sent without waiting, not answered */
+    int64_t live_last_us;     /* last liveness pass */
+    int64_t silent_us;        /* serviced time since the last RTSP answer */
+    int64_t silent_clear_us;  /* the part of it that was not congested */
+    int64_t last_heard_us;    /* last packet of any kind from the receiver */
+    bool alac;                /* send ALAC (verbatim frames), not PCM */
 
     /* Transmit queue. The send path never waits for the Wi-Fi driver: a
      * packet it refuses (ENOMEM and friends: its queue is full) stays queued
@@ -130,6 +194,9 @@ struct ap_sender {
     uint32_t st_rtx_req, st_rtx_pkts, st_rtx_miss; /* requests, packets asked, too old */
     uint32_t st_rtx_sent, st_rtx_fail; /* resends sent; lost to overflow or errors */
     uint32_t st_sync_fail, st_timing_fail;
+    uint32_t st_timing_req;               /* timing requests received */
+    uint32_t st_fb_sent, st_fb_answered;  /* keep-alives */
+    int64_t st_max_silent_us;             /* longest wait for an RTSP answer */
     int64_t st_max_stall_us; /* longest time the sockets went unserviced */
     int st_last_errno;
     int64_t next_stats_us;
@@ -227,11 +294,93 @@ static int udp_send_to(int fd, const char *ip, uint16_t port, const void *data, 
  * so it waits in our queue rather than holding up the loop. */
 static bool tx_queue_full(int err)
 {
-    return err == ENOMEM || err == EAGAIN || err == ENOBUFS
+    bool full = err == ENOMEM || err == EAGAIN || err == ENOBUFS
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-           || err == EWOULDBLOCK
+                || err == EWOULDBLOCK
 #endif
         ;
+    if (full) {
+        note_refused();
+    }
+    return full;
+}
+
+/* ---------------------------------------------------------------- liveness */
+
+static void heard(ap_sender_t *s) { s->last_heard_us = ap_now_us(); }
+
+/* An RTSP answer arrived; async: to a request we did not wait for. */
+static void answered(ap_sender_t *s, bool async)
+{
+    heard(s);
+    s->silent_us = s->silent_clear_us = 0;
+    if (async && s->outstanding > 0) {
+        s->outstanding--;
+    }
+}
+
+static void keepalive_reset(ap_sender_t *s)
+{
+    s->outstanding = 0;
+    s->quiet_granted = false;
+    s->silent_us = s->silent_clear_us = 0;
+    s->live_last_us = 0;
+    s->last_heard_us = ap_now_us();
+}
+
+/* Ages the session by the serviced time since the last pass. Returns a
+ * reason if the receiver is to be given up, else NULL. */
+static const char *liveness(ap_sender_t *s, int64_t now)
+{
+    int64_t dt = s->live_last_us ? now - s->live_last_us : 0;
+    s->live_last_us = now;
+    if (dt < 0) {
+        dt = 0;
+    } else if (dt > LIVE_STEP_MAX_US) {
+        dt = LIVE_STEP_MAX_US; /* the caller stalled: not the receiver's fault */
+    }
+    s->silent_us += dt;
+    if (!congested()) {
+        s->silent_clear_us += dt;
+    }
+    if (s->silent_us > s->st_max_silent_us) {
+        s->st_max_silent_us = s->silent_us;
+    }
+    bool deaf = now - s->last_heard_us > LIVE_HEARD_US;
+    if (s->silent_us > LIVE_MAX_US) {
+        return "no answer for 60 s";
+    }
+    if (deaf && s->silent_clear_us > LIVE_SILENT_US) {
+        return "no answer for 10 s and nothing else heard";
+    }
+    if (deaf && s->silent_us > LIVE_DEAF_MAX_US) {
+        return "no answer for 30 s (congested) and nothing else heard";
+    }
+    return NULL;
+}
+
+/* Before an RTSP write: if the driver has been refusing sends, hold every
+ * member's audio back for a moment so the TCP segment finds room (see
+ * RTSP_QUIET_MS). Serves this member's sockets meanwhile. */
+static void service_aux(ap_sender_t *s, int timeout_ms);
+
+static bool rtsp_quiet_wait(ap_sender_t *s)
+{
+    if (!congested()) {
+        return false;
+    }
+    s_quiet_until_ms = now_ms() + RTSP_QUIET_MS;
+    while (tx_quiet()) {
+        service_aux(s, 5);
+    }
+    return true;
+}
+
+/* How long the current quiet has left, in us (0 if none). */
+static int64_t quiet_left_us(void)
+{
+    int32_t ms = (int32_t)(s_quiet_until_ms - now_ms());
+    return ms > 0 ? (int64_t)ms * 1000 : 0;
 }
 
 /* ---------------------------------------------------------------- RTSP */
@@ -314,12 +463,22 @@ static int request_(ap_sender_t *s, const char *method, const char *uri, const c
         }
     }
 #endif
-    if (ap_conn_send(&s->rtsp, head, (size_t)n) != 0 ||
-        (body_len && ap_conn_send(&s->rtsp, body, body_len) != 0)) {
+    /* periodic() holds audio back itself before a keep-alive. */
+    bool waited = !s->quiet_granted && rtsp_quiet_wait(s);
+    s->quiet_granted = false;
+    int sent = ap_conn_send(&s->rtsp, head, (size_t)n) != 0 ||
+                       (body_len && ap_conn_send(&s->rtsp, body, body_len) != 0)
+                   ? -1
+                   : 0;
+    if (waited) {
+        s_quiet_until_ms = now_ms(); /* written (lwIP has tried to send it): audio resumes */
+    }
+    if (sent != 0) {
         AP_LOGE(TAG, "send %s failed", method);
         return -1;
     }
     if (s->send_only) {
+        s->outstanding++;
         return 0;
     }
 
@@ -337,8 +496,9 @@ static int request_(ap_sender_t *s, const char *method, const char *uri, const c
             AP_LOGE(TAG, "%s %s: no response (%d)", method, uri, rc);
             return -1;
         }
-        s->feedback_unanswered = 0; /* the receiver is answering */
-        if (cseq >= 0 && msg.cseq >= 0 && msg.cseq != cseq) {
+        bool ours = !(cseq >= 0 && msg.cseq >= 0 && msg.cseq != cseq);
+        answered(s, !ours); /* the receiver is answering */
+        if (!ours) {
             AP_LOGD(TAG, "skipping response for CSeq %d", msg.cseq); /* e.g. a keep-alive's */
             continue;
         }
@@ -376,6 +536,13 @@ static int rtsp(ap_sender_t *s, const char *method, const char *uri, const char 
 static int rtsp_async(ap_sender_t *s, const char *headers, const char *content_type,
                       const uint8_t *body, size_t len)
 {
+    /* Requests stuck behind a full Wi-Fi queue pile up in lwIP's send buffer
+     * (5.7 KB); once it is full, send() would block the stream. */
+    if (s->outstanding >= MAX_OUTSTANDING) {
+        AP_LOGW(TAG, "%s: %d requests unanswered, SET_PARAMETER skipped", s->remote_ip,
+                s->outstanding);
+        return -1;
+    }
     s->send_only = true;
     int rc = rtsp(s, "SET_PARAMETER", NULL, headers, content_type, body, len, NULL);
     s->send_only = false;
@@ -562,10 +729,12 @@ static int setup_stream(ap_sender_t *s)
     s->audio_counter = 0;
 
     bplist_writer_init(&w, body, sizeof(body));
-    bplist_dict_put(&w, &st, "audioFormat", bplist_add_int(&w, 0x800)); /* PCM 44100/16/2 */
+    /* PCM 44100/16/2 (ct 1), or ALAC 44100/16/2 (ct 2) as OwnTone sends it
+     * (src/outputs/airplay.c, the only difference from PCM). */
+    bplist_dict_put(&w, &st, "audioFormat", bplist_add_int(&w, s->alac ? 0x40000 : 0x800));
     bplist_dict_put(&w, &st, "audioMode", bplist_add_string(&w, "default"));
     bplist_dict_put(&w, &st, "controlPort", bplist_add_int(&w, s->control_port));
-    bplist_dict_put(&w, &st, "ct", bplist_add_int(&w, 1)); /* raw PCM */
+    bplist_dict_put(&w, &st, "ct", bplist_add_int(&w, s->alac ? 2 : 1));
     bplist_dict_put(&w, &st, "isMedia", bplist_add_bool(&w, true));
     bplist_dict_put(&w, &st, "latencyMax", bplist_add_int(&w, 88200));
     bplist_dict_put(&w, &st, "latencyMin", bplist_add_int(&w, 11025));
@@ -618,6 +787,8 @@ static void handle_timing(ap_sender_t *s)
     if (n < 32) {
         return;
     }
+    heard(s);
+    s->st_timing_req++;
     uint64_t now = ntp_now();
     uint8_t resp[32] = {0};
     resp[0] = req[0];
@@ -631,7 +802,9 @@ static void handle_timing(ap_sender_t *s)
     put_be32(resp + 28, (uint32_t)now);
     /* Not queued: a late reply would carry a stale time. The receiver asks
      * again. */
-    if (udp_send(s->timing_fd, &from, resp, sizeof(resp)) != 0) {
+    int err = udp_send(s->timing_fd, &from, resp, sizeof(resp));
+    if (err != 0) {
+        tx_queue_full(err); /* counts as congestion */
         s->st_timing_fail++;
     }
 }
@@ -646,10 +819,11 @@ static backlog_entry_t *backlog_get(ap_sender_t *s, uint16_t seq)
  * audio in order. Stops at the first send refused for a full Wi-Fi queue
  * and leaves the rest for the next pass; a packet that fails for any other
  * reason is dropped so it cannot block the queue. Returns how many audio
- * packets went out. */
+ * packets went out. Sends nothing while an RTSP write is waiting for room
+ * (tx_quiet). */
 static unsigned flush_tx(ap_sender_t *s)
 {
-    if (!s->connected) {
+    if (!s->connected || tx_quiet()) {
         return 0;
     }
     while (s->rtxq_len) {
@@ -714,6 +888,7 @@ static void handle_control(ap_sender_t *s)
     if (n < 8 || (req[1] & 0x7F) != 0x55) {
         return;
     }
+    heard(s);
     uint16_t lost = get_be16(req + 4);
     uint16_t count = get_be16(req + 6);
     AP_LOGD(TAG, "retransmit request: %u (+%u)", lost, count);
@@ -756,6 +931,7 @@ static void handle_events(ap_sender_t *s)
     int rc;
     while ((rc = ap_conn_read_message(&s->events, s->event_buf, sizeof(s->event_buf), &msg, 0)) ==
            0) {
+        heard(s);
         AP_LOGD(TAG, "event: %s", msg.start_line);
         char reply[256];
         int n = snprintf(reply, sizeof(reply),
@@ -825,14 +1001,14 @@ static int send_sync(ap_sender_t *s)
     if (err == 0) {
         s->first_sync = false;
     } else {
+        tx_queue_full(err); /* counts as congestion */
         s->st_sync_fail++;
     }
     return err;
 }
 
-/* Periodic work for one member: sync packets and the /feedback keep-alive.
- * Returns -1 if the session failed. */
-static int periodic(ap_sender_t *s, int64_t now)
+/* Periodic work for one member: the stats line and sync packets. */
+static void periodic(ap_sender_t *s, int64_t now)
 {
     if (s->st_sent && now >= s->next_stats_us) {
         if (s->next_stats_us) {
@@ -842,14 +1018,19 @@ static int periodic(ap_sender_t *s, int64_t now)
             AP_LOGI(TAG,
                     "%s: %u packets, %u late, %u full, queue max %u, %u dropped, "
                     "%u failed (errno %d); resends: %u requests, %u packets, %u sent, "
-                    "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms",
+                    "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms; "
+                    "timing requests %u; keep-alives %u sent, %u answered, longest wait %u ms",
                     s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_late,
                     (unsigned)s->st_txq_full, (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
                     (unsigned)s->st_send_fail, s->st_last_errno, (unsigned)s->st_rtx_req,
                     (unsigned)(s->st_rtx_pkts + s->st_rtx_miss), (unsigned)s->st_rtx_sent,
                     (unsigned)s->st_rtx_fail, (unsigned)s->st_rtx_miss,
                     (unsigned)s->st_sync_fail, (unsigned)s->st_timing_fail,
-                    (unsigned)(s->st_max_stall_us / 1000));
+                    (unsigned)(s->st_max_stall_us / 1000), (unsigned)s->st_timing_req,
+                    (unsigned)s->st_fb_sent, (unsigned)s->st_fb_answered,
+                    (unsigned)(s->st_max_silent_us / 1000));
+            s->st_timing_req = s->st_fb_sent = s->st_fb_answered = 0;
+            s->st_max_silent_us = s->silent_us;
             s->st_sent = s->st_late = s->st_txq_full = s->st_txq_drop = 0;
             s->st_txq_max = s->txq_len;
             s->st_send_fail = 0;
@@ -861,16 +1042,42 @@ static int periodic(ap_sender_t *s, int64_t now)
         }
         s->next_stats_us = now + 10000000;
     }
-    if (s->remote_control_port && now >= s->next_sync_us) {
+    if (s->remote_control_port && now >= s->next_sync_us && !tx_quiet()) {
         /* A sync refused by a full queue is tried again shortly (with the
          * time it is then sent at). */
         s->next_sync_us = now + (send_sync(s) == 0 ? 1000000 : 20000);
     }
+}
+
+/* The /feedback keep-alive and the check that the receiver is still there.
+ * Sends no UDP, so service_group runs it for every member before anything
+ * else goes out. Returns -1 if the session failed. */
+static int keepalive(ap_sender_t *s, int64_t now)
+{
+    if (s->rtsp.fd < 0) {
+        return 0;
+    }
+    const char *lost = liveness(s, now);
+    if (lost) {
+        AP_LOGW(TAG, "%s: %s (%d keep-alives unanswered)", s->remote_ip, lost, s->outstanding);
+        return -1;
+    }
     if (now >= s->next_feedback_us) {
-        s->next_feedback_us = now + 2000000;
-        if (++s->feedback_unanswered > 5) {
-            AP_LOGW(TAG, "%s: no answer to feedback for 10 s", s->remote_ip);
-            return -1;
+        if (s->outstanding >= MAX_OUTSTANDING) {
+            /* Enough in flight: more would only fill lwIP's send buffer. */
+            s->next_feedback_us = now + FEEDBACK_US;
+            return 0;
+        }
+        if (congested() && !s->quiet_granted) {
+            /* Hold audio back first and write once the driver has room:
+             * on the first pass after the quiet ends, before anything is
+             * sent (members that write at the same time all find room). */
+            s_quiet_until_ms = now_ms() + RTSP_QUIET_MS;
+            s->quiet_granted = true;
+            return 0;
+        }
+        if (s->quiet_granted && tx_quiet()) {
+            return 0;
         }
         s->send_only = true;
         int rc = rtsp(s, "POST", "/feedback", NULL, NULL, NULL, 0, NULL);
@@ -879,6 +1086,11 @@ static int periodic(ap_sender_t *s, int64_t now)
             AP_LOGW(TAG, "%s: feedback failed", s->remote_ip);
             return -1;
         }
+        s->st_fb_sent++;
+        /* Unanswered while congested: the request may be stuck in lwIP, and
+         * the next write is what retries it. */
+        s->next_feedback_us =
+            now + (s->outstanding > 1 && congested() ? FEEDBACK_RETRY_US : FEEDBACK_US);
     }
     return 0;
 }
@@ -901,6 +1113,8 @@ static size_t live_members(ap_sender_t *const *ss, size_t n)
 /* Wait until deadline_us, servicing every member's sockets and periodic
  * tasks. A member whose session fails is marked disconnected and skipped.
  * Returns the number of members still connected. */
+static unsigned s_turn; /* which member flushes first (player thread only) */
+
 static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_us)
 {
     for (;;) {
@@ -912,23 +1126,38 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
         fd_set rfds;
         FD_ZERO(&rfds);
         int maxfd = -1;
-        for (size_t i = 0; i < n; i++) {
-            ap_sender_t *s = ss[i];
+        /* Members share the Wi-Fi queue, and the first to flush takes every
+         * slot it freed: take turns at going first, or on a congested link
+         * one room gets all the airtime and the next none. */
+        size_t first = n ? s_turn++ % n : 0;
+        /* Every member's keep-alive first: those due after a quiet are all
+         * written before any UDP goes out. */
+        for (size_t j = 0; j < n; j++) {
+            ap_sender_t *s = ss[(first + j) % n];
+            if (s && s->connected && keepalive(s, now) != 0) {
+                drop_member(s);
+            }
+        }
+        for (size_t j = 0; j < n; j++) {
+            ap_sender_t *s = ss[(first + j) % n];
             if (!s || !s->connected) {
                 continue;
             }
             if (s->last_service_us && now - s->last_service_us > s->st_max_stall_us) {
                 s->st_max_stall_us = now - s->last_service_us;
             }
-            if (periodic(s, now) != 0) {
-                drop_member(s);
-                continue;
-            }
+            periodic(s, now);
             s->st_late += flush_tx(s);
             now = ap_now_us();
             int64_t until_sync = s->next_sync_us - now;
             if (s->remote_control_port && until_sync < wait) {
                 wait = until_sync < 0 ? 0 : until_sync;
+            }
+            /* A keep-alive waiting for a quiet is due when it ends. */
+            int64_t until_feedback =
+                s->quiet_granted ? quiet_left_us() : s->next_feedback_us - now;
+            if (s->rtsp.fd >= 0 && until_feedback < wait) {
+                wait = until_feedback < 0 ? 0 : until_feedback;
             }
             /* Packets waiting for the Wi-Fi queue: look again soon. Not 0:
              * that would spin a core the decoder needs. */
@@ -982,7 +1211,8 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
                     AP_LOGE(TAG, "%s closed the connection", s->remote_ip);
                     drop_member(s);
                 } else if (r == 0) {
-                    s->feedback_unanswered = 0;
+                    answered(s, true);
+                    s->st_fb_answered++;
                 }
             }
         }
@@ -1001,16 +1231,52 @@ static int service_until(ap_sender_t *s, int64_t deadline_us)
 
 /* ---------------------------------------------------------------- audio */
 
+/* An ALAC frame holding the samples uncompressed ("escape" frame), as
+ * Apple's ALACEncoder::EncodeStereoEscape writes it: element tag CPE (1)
+ * and instance 0, 12 unused bits, then partialFrame 0, bytesShifted 0,
+ * escape 1, the samples interleaved L R as 16-bit values, the END tag (7),
+ * and padding to a byte. Bits go most significant first. A full frame of
+ * 352 (the spf in SETUP) needs no sample count. It is 4 bytes larger than
+ * PCM: this only tells whether a receiver takes ALAC (ct 2) from us; the
+ * saving needs a real encoder. */
+static size_t alac_verbatim(const int16_t *frames, uint8_t *out)
+{
+    size_t bit = 0;
+    memset(out, 0, ALAC_VERBATIM_BYTES);
+#define PUT_BITS(v, nbits)                                                                         \
+    for (int b_ = (nbits)-1; b_ >= 0; b_--, bit++) {                                               \
+        if (((uint32_t)(v) >> b_) & 1) {                                                           \
+            out[bit >> 3] |= (uint8_t)(0x80 >> (bit & 7));                                         \
+        }                                                                                          \
+    }
+    PUT_BITS(1, 3);  /* ID_CPE: a channel pair */
+    PUT_BITS(0, 4);  /* element instance */
+    PUT_BITS(0, 12); /* unused */
+    PUT_BITS(1, 4);  /* partialFrame 0, bytesShifted 0 (2 bits), escape 1 */
+    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+        PUT_BITS((uint16_t)frames[i], 16);
+    }
+    PUT_BITS(7, 3); /* ID_END */
+#undef PUT_BITS
+    return (bit + 7) / 8;
+}
+
 static int send_packet(ap_sender_t *s, const int16_t *frames)
 {
     uint8_t pkt[PACKET_BYTES];
-    uint8_t pcm[PCM_BYTES];
+    uint8_t payload[PAYLOAD_MAX];
+    size_t plen;
 
-    /* AirPlay PCM is big-endian. */
-    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
-        uint16_t v = (uint16_t)frames[i];
-        pcm[2 * i] = (uint8_t)(v >> 8);
-        pcm[2 * i + 1] = (uint8_t)v;
+    if (s->alac) {
+        plen = alac_verbatim(frames, payload);
+    } else {
+        /* AirPlay PCM is big-endian. */
+        for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+            uint16_t v = (uint16_t)frames[i];
+            payload[2 * i] = (uint8_t)(v >> 8);
+            payload[2 * i + 1] = (uint8_t)v;
+        }
+        plen = PCM_BYTES;
     }
 
     pkt[0] = 0x80;
@@ -1021,20 +1287,21 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
 
     uint8_t nonce[12];
     ap_nonce_counter(s->audio_counter, nonce);
-    if (ap_chachapoly_encrypt(s->shk, nonce, pkt + 4, 8, pcm, PCM_BYTES, pkt + RTP_HEADER,
-                              pkt + RTP_HEADER + PCM_BYTES) != 0) {
+    if (ap_chachapoly_encrypt(s->shk, nonce, pkt + 4, 8, payload, plen, pkt + RTP_HEADER,
+                              pkt + RTP_HEADER + plen) != 0) {
         return -1;
     }
-    memcpy(pkt + RTP_HEADER + PCM_BYTES + 16, nonce + 4, 8);
+    memcpy(pkt + RTP_HEADER + plen + 16, nonce + 4, 8);
     s->audio_counter++;
+    size_t len = RTP_HEADER + plen + 16 + 8;
 
     /* Into the backlog, then out through the transmit queue: the stream
      * clock moves on whether or not the Wi-Fi driver took the packet yet. */
     backlog_entry_t *e = &s->backlog[s->rtpseq % AP_SENDER_BACKLOG];
     e->seq = s->rtpseq;
     e->valid = true;
-    e->len = sizeof(pkt);
-    memcpy(e->data, pkt, sizeof(pkt));
+    e->len = (uint16_t)len;
+    memcpy(e->data, pkt, len);
 
     s->first_packet = false;
     s->rtpseq++;
@@ -1140,8 +1407,9 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
     if (service_group(ss, n, due) == 0) {
         return 0;
     }
-    for (size_t i = 0; i < n; i++) {
-        ap_sender_t *s = ss[i];
+    size_t first = s_turn++ % n; /* take turns, as in service_group */
+    for (size_t k = 0; k < n; k++) {
+        ap_sender_t *s = ss[(first + k) % n];
         if (s && s->connected && send_packet(s, frames) != 0) {
             drop_member(s);
         }
@@ -1165,6 +1433,7 @@ ap_sender_t *ap_sender_create(const ap_sender_config_t *config)
     snprintf(s->name, sizeof(s->name), "%s", config && config->name ? config->name : "Vyknoll");
     snprintf(s->device_id, sizeof(s->device_id), "%s",
              config && config->device_id ? config->device_id : "AA:BB:CC:DD:EE:FF");
+    s->alac = config && config->alac;
     s->rtsp.fd = -1;
     s->events.fd = -1;
     s->timing_fd = s->control_fd = s->data_fd = -1;
@@ -1194,7 +1463,7 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
     snprintf(s->dacp_id, sizeof(s->dacp_id), "%02X%02X%02X%02X%02X%02X%02X%02X", rnd[8], rnd[9],
              rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]);
     s->cseq = 0;
-    s->feedback_unanswered = 0;
+    keepalive_reset(s);
 
     if (ap_conn_open(&s->rtsp, ip, port, 3000) != 0) {
         AP_LOGE(TAG, "connect to %s:%u failed", ip, port);
@@ -1227,8 +1496,9 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
     if (ap_sender_flush(s) != 0) {
         goto fail;
     }
-    s->next_feedback_us = ap_now_us() + 2000000;
-    AP_LOGI(TAG, "streaming session with %s established", ip);
+    keepalive_reset(s);
+    s->next_feedback_us = ap_now_us() + FEEDBACK_US;
+    AP_LOGI(TAG, "streaming session with %s established (%s)", ip, s->alac ? "ALAC" : "PCM");
     return 0;
 
 fail:

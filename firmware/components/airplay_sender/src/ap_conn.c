@@ -86,10 +86,16 @@ void ap_conn_enable_encryption(ap_conn_t *c, const uint8_t out_key[32], const ui
     c->encrypted = true;
 }
 
+/* TCP sends go through this, so the host test can fake a Wi-Fi driver that
+ * holds segments back. */
+#ifndef AP_TCP_SEND
+#define AP_TCP_SEND send
+#endif
+
 static int send_all(int fd, const uint8_t *p, size_t len)
 {
     while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
+        ssize_t n = AP_TCP_SEND(fd, p, len, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

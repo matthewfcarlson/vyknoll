@@ -30,6 +30,10 @@ typedef struct ap_sender ap_sender_t;
 typedef struct {
     const char *name;      /* shown on the receiver, e.g. "Vyknoll" */
     const char *device_id; /* "AA:BB:CC:DD:EE:FF" style */
+    /* Experimental: declare the stream as ALAC (ct 2) and send uncompressed
+     * ("escape") ALAC frames. Same airtime as PCM (4 bytes more a packet);
+     * it only probes whether a receiver accepts ALAC from us. 0: PCM. */
+    int alac;
 } ap_sender_config_t;
 
 ap_sender_t *ap_sender_create(const ap_sender_config_t *config);

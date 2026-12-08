@@ -93,6 +93,17 @@ static const audio_io_t FWD_IO = {fwd_read, fwd_seek, fwd_tell, fwd_close};
 int main(int argc, char **argv)
 {
     if (getenv("AP_DEBUG")) ap_host_debug = 1;
+    /* --alac anywhere: send ALAC (verbatim frames) instead of PCM. Taken out
+     * before the positional arguments are read. */
+    int alac = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--alac") == 0) {
+            alac = 1;
+            memmove(&argv[i], &argv[i + 1], (size_t)(argc - i) * sizeof(*argv));
+            argc--;
+            i--;
+        }
+    }
     if (argc >= 5 && strcmp(argv[1], "--srp") == 0) return srp_mode(argc, argv);
     if (argc >= 4 && (strcmp(argv[1], "--decode") == 0 || strcmp(argv[1], "--decode-fwd") == 0)) {
         audio_file_t *f;
@@ -121,7 +132,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <ip>[,<ip>...] [seconds] [volume%%] [file]\n"
+        fprintf(stderr, "usage: %s [--alac] <ip>[,<ip>...] [seconds] [volume%%] [file]\n"
+                        "  --alac sends ALAC (uncompressed frames) instead of PCM\n"
                         "  several IPs play in sync; AP_JOIN_AFTER=<s> connects the second one\n"
                         "  that many seconds into the stream (tests joining a playing group)\n",
                 argv[0]);
@@ -146,7 +158,10 @@ int main(int argc, char **argv)
         }
     }
 
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:48:4F:53"}; /* not the boards' */
+    fprintf(stderr, "to %s for %.1f s at volume %.0f%%, %s, %s\n", ip, seconds, (double)volume,
+            alac ? "ALAC" : "PCM", argc > 4 ? argv[4] : "440 Hz tone");
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:48:4F:53", /* not the boards' */
+                              .alac = alac};
     enum { MAX_RX = 8 };
     ap_sender_t *group[MAX_RX] = {0};
     char *ips[MAX_RX];

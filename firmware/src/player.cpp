@@ -416,7 +416,7 @@ const char *device_id()
 // mDNS wait); if that fails, browse again: the receiver may have moved.
 ap_sender_t *connect_room(const char *room)
 {
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id()};
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = 0};
     ap_sender_t *s = ap_sender_create(&cfg);
     if (!s) {
         return nullptr;

@@ -29,10 +29,11 @@ target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src
 target_compile_options(ap_send PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ap_send PRIVATE mbedcrypto m)
 
-# Transmit queue test (fake ENOMEM bursts, loopback only). It includes
-# airplay_sender.c itself to reach the internals.
+# Transmit queue and keep-alive test (fake ENOMEM bursts, loopback only). It
+# includes airplay_sender.c and ap_conn.c itself to reach the internals and
+# hook their sends.
 set(TEST_SRCS ${CORE_SRCS})
-list(FILTER TEST_SRCS EXCLUDE REGEX "airplay_sender\\.c$")
+list(FILTER TEST_SRCS EXCLUDE REGEX "(airplay_sender|ap_conn)\\.c$")
 add_executable(ap_sender_test sender_test.c ${TEST_SRCS})
 target_include_directories(ap_sender_test PRIVATE ${CORE}/include ${CORE}/src)
 target_compile_options(ap_sender_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
