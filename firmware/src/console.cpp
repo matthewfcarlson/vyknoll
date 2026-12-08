@@ -103,7 +103,9 @@ static void cmd_ls(const char *path)
         if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
             printf("  %s/\n", e->d_name);
         } else {
-            printf("  %-40s %ld\n", e->d_name, (long)(stat(full, &st) == 0 ? st.st_size : -1));
+            bool ok = stat(full, &st) == 0;
+            printf("  %-40s %ld %lld\n", e->d_name, (long)(ok ? st.st_size : -1),
+                   (long long)(ok ? st.st_mtime : 0)); // size, last modified (epoch s)
         }
     }
     closedir(d);
@@ -116,7 +118,7 @@ static void run(int argc, char **argv)
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
                "screen:   quiet [seconds|off] (dark after that long idle; default 60)\n"
-               "cache:    cache [water H L reserveMB | evict] (tracks; eviction test) | prefill [now] (state; now: start a pass)\n"
+               "cache:    cache [water H L reserveMB | evict | rm <file>] (tracks; eviction test; delete a cached file) | prefill [now] (state; now: start a pass)\n"
                "plex:     albums [n] (recently added) | playlists | album <plex:key|plex:playlist:key|url|path> (plays in the rooms; playlists shuffled)\n"
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
@@ -305,6 +307,9 @@ static void run(int argc, char **argv)
             cache_set_water(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
         }
         cache_print_water(printf);
+    } else if (strcmp(c, "cache") == 0 && argc >= 3 && strcmp(argv[1], "rm") == 0) {
+        int rc = cache_remove(argv[2]);
+        printf("%s: %s\n", argv[2], rc == 0 ? "deleted" : rc > 0 ? "in use, kept" : "no such file");
     } else if (strcmp(c, "cache") == 0 && argc >= 2 && strcmp(argv[1], "evict") == 0) {
         cache_housekeep_now();
         printf("idle eviction runs at the next idle moment\n");
