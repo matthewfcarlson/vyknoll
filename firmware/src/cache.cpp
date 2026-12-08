@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
@@ -470,12 +471,22 @@ void prune()
 
 // Scheduled eviction while idle: above HIGH_WATER of the card in use,
 // delete least recently used tracks down to LOW_WATER.
+// File times are what eviction orders by. Until SNTP has set the clock
+// they read 1980, so a file played now would look like the oldest.
+bool clock_valid()
+{
+    return time(nullptr) > 1735689600; // 2025-01-01
+}
+
 void housekeeping()
 {
     static int64_t last;
     int64_t now = esp_timer_get_time();
     if (last && now - last < 10 * 60 * 1000000LL && !s_housekeep_now) {
         return;
+    }
+    if (!clock_valid()) {
+        return; // scheduled eviction waits for real file times
     }
     s_housekeep_now = false;
     last = now;
@@ -952,7 +963,9 @@ audio_file *cache_open(const char *url, bool urgent, int timeout_ms)
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     if (e->complete) {
-        utime(final_path(e).c_str(), nullptr); // last used, for eviction
+        if (clock_valid()) {
+            utime(final_path(e).c_str(), nullptr); // last used, for eviction
+        }
     }
 
     auto *r = new Reader();
