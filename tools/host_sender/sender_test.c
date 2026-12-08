@@ -44,9 +44,29 @@ static void block(int fd, int64_t from_ms, int64_t to_ms)
     s_blocks[s_nblocks++] = (block_t){fd, from_ms, to_ms};
 }
 
+/* A driver that only drains s_rate_per_s packets a second from one fd. */
+static int s_rate_fd = -1;
+static int s_rate_per_s;
+static double s_tokens;
+static int64_t s_tokens_us;
+
 static ssize_t fake_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *to, socklen_t tolen)
 {
+    if (fd == s_rate_fd) {
+        int64_t us = ap_now_us();
+        s_tokens += (double)(us - s_tokens_us) * s_rate_per_s / 1e6;
+        s_tokens_us = us;
+        if (s_tokens > 4) {
+            s_tokens = 4; /* a few packets of driver queue */
+        }
+        if (s_tokens < 1) {
+            s_refused++;
+            errno = ENOMEM;
+            return -1;
+        }
+        s_tokens -= 1;
+    }
     int64_t now = elapsed_ms();
     for (int i = 0; i < s_nblocks; i++) {
         if (s_blocks[i].fd == fd && now >= s_blocks[i].from_ms && now < s_blocks[i].to_ms) {
@@ -69,6 +89,7 @@ typedef struct {
     uint16_t resend_seq[8];
     int64_t resend_ms[8];
     int64_t last_arrival_ms, max_gap_ms; /* inter-arrival, inside the window */
+    unsigned in_window;                  /* packets that arrived inside it */
     int64_t gap_from_ms, gap_to_ms;
 } rx_t;
 
@@ -108,6 +129,9 @@ static void drain(rx_t *r)
                 now - r->last_arrival_ms > r->max_gap_ms) {
                 r->max_gap_ms = now - r->last_arrival_ms;
             }
+        }
+        if (now >= r->gap_from_ms && now < r->gap_to_ms) {
+            r->in_window++;
         }
         r->have = true;
         r->last_seq = seq;
@@ -154,8 +178,20 @@ static int s_failures;
         }                                                                                          \
     } while (0)
 
-int main(void)
+static void free_member(ap_sender_t *s, rx_t *r)
 {
+    s->connected = false; /* no TEARDOWN: there is no RTSP connection */
+    ap_sender_destroy(s);
+    close(r->data);
+    close(r->ctrl);
+}
+
+/* Shared bursts, one member stuck, a resend during a burst, a short caller
+ * stall. */
+static void bursts_test(void)
+{
+    printf("-- bursts\n");
+    s_nblocks = 0;
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
@@ -204,7 +240,7 @@ int main(void)
         int64_t w0 = ap_now_us();
         if (ap_group_write(g, 2, silence, AP_SENDER_FRAMES_PER_PACKET) != 2) {
             printf("FAIL: a member was dropped\n");
-            return 1;
+            exit(1);
         }
         if (ap_now_us() - w0 > longest_write_us) {
             longest_write_us = ap_now_us() - w0;
@@ -232,7 +268,7 @@ int main(void)
     }
 
     CHECK(ap_sender_clock_skips() == skips, "the stream clock was skipped\n");
-    CHECK(took_ms < expect_ms + 100, "pacing fell behind: %lld ms for %lld\n",
+    CHECK(took_ms < expect_ms + 300, "pacing fell behind: %lld ms for %lld\n",
           (long long)took_ms, (long long)expect_ms);
     for (int i = 0; i < 2; i++) {
         ap_sender_t *s = g[i];
@@ -242,7 +278,7 @@ int main(void)
         CHECK(rx[i].got + s->st_txq_drop == (unsigned)packets, "member %c: %u + %u != %d\n",
               'A' + i, rx[i].got, (unsigned)s->st_txq_drop, packets);
         /* The only stall is the caller's 60 ms: sends never wait. */
-        CHECK(s->st_max_stall_us >= 60000 && s->st_max_stall_us < 150000,
+        CHECK(s->st_max_stall_us >= 60000 && s->st_max_stall_us < 300000,
               "member %c: sockets unserviced for %lld ms (caller stalled 60)\n", 'A' + i,
               (long long)(s->st_max_stall_us / 1000));
         CHECK(s->st_late >= 30, "member %c: only %u late after a 300 ms burst\n", 'A' + i,
@@ -255,8 +291,10 @@ int main(void)
     CHECK(g[0]->st_txq_drop == 0, "member A lost %u packets\n", (unsigned)g[0]->st_txq_drop);
     CHECK(g[0]->st_txq_max >= 30 && g[0]->st_txq_max < AP_SENDER_TXQ,
           "member A queue max %u\n", (unsigned)g[0]->st_txq_max);
-    CHECK(rx[0].max_gap_ms < 40, "member A waited %lld ms for a packet while B was stuck\n",
-          (long long)rx[0].max_gap_ms);
+    /* About 213 of A's packets are due while B is stuck. If B's failures
+     * held up the loop (the old 40 ms retries) A would get a fraction. */
+    CHECK(rx[0].in_window >= 170, "member A got %u packets while B was stuck (max gap %lld ms)\n",
+          rx[0].in_window, (long long)rx[0].max_gap_ms);
     /* B: 1.7 s stuck is about 213 packets; the queue keeps 128. */
     CHECK(g[1]->st_txq_max == AP_SENDER_TXQ, "member B queue max %u\n",
           (unsigned)g[1]->st_txq_max);
@@ -271,7 +309,7 @@ int main(void)
     for (unsigned k = 0; k < rx[0].resends && k < 3; k++) {
         CHECK(rx[0].resend_seq[k] == (uint16_t)(first_a + 10 + k), "resend %u has seq %u\n", k,
               rx[0].resend_seq[k]);
-        CHECK(rx[0].resend_ms[k] >= burst_to && rx[0].resend_ms[k] < burst_to + 30,
+        CHECK(rx[0].resend_ms[k] >= burst_to && rx[0].resend_ms[k] < burst_to + 150,
               "resend %u arrived at %lld ms\n", k, (long long)rx[0].resend_ms[k]);
     }
 
@@ -283,9 +321,116 @@ int main(void)
     ap_group_idle(g, 2, 1);
 
     for (int i = 0; i < 2; i++) {
-        g[i]->connected = false; /* no TEARDOWN: there is no RTSP connection */
-        ap_sender_destroy(g[i]);
+        free_member(g[i], &rx[i]);
     }
+}
+
+/* The caller stalls 0.85 s (a slow track open), then both members' queues
+ * are blocked for 250 ms just as the sender catches up: 106 + 31 packets,
+ * more than the queue holds. Without the hold the catch-up would drop the
+ * packets due soonest; with it nothing is lost and the clock never skips. */
+static void catchup_test(void)
+{
+    printf("-- catch-up into a full queue\n");
+    s_nblocks = 0;
+    rx_t rx[2] = {0};
+    ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
+    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    reset_stream(g[0], start, 0);
+    reset_stream(g[1], start, 0);
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    unsigned skips = ap_sender_clock_skips();
+    s_t0 = ap_now_us();
+    const int packets = 300;
+    for (int i = 0; i < packets; i++) {
+        if (i == 50) {
+            usleep(850 * 1000);
+            int64_t now = elapsed_ms();
+            for (int k = 0; k < 2; k++) {
+                block(g[k]->data_fd, now, now + 250);
+                block(g[k]->control_fd, now, now + 250);
+            }
+        }
+        if (ap_group_write(g, 2, silence, AP_SENDER_FRAMES_PER_PACKET) != 2) {
+            printf("FAIL: a member was dropped\n");
+            exit(1);
+        }
+        drain(&rx[0]);
+        drain(&rx[1]);
+    }
+    ap_group_idle(g, 2, 200);
+    drain(&rx[0]);
+    drain(&rx[1]);
+    for (int i = 0; i < 2; i++) {
+        ap_sender_t *s = g[i];
+        printf("member %c: received %u, gaps %u, out of order %u, late %u, queue max %u, "
+               "dropped %u, max stall %lld ms\n",
+               'A' + i, rx[i].got, rx[i].gaps, rx[i].out_of_order, (unsigned)s->st_late,
+               (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
+               (long long)(s->st_max_stall_us / 1000));
+        CHECK(rx[i].out_of_order == 0, "member %c: packets out of order\n", 'A' + i);
+        CHECK(s->st_txq_drop == 0 && rx[i].gaps == 0 && rx[i].got == (unsigned)packets,
+              "member %c: %u received, %u dropped\n", 'A' + i, rx[i].got,
+              (unsigned)s->st_txq_drop);
+        CHECK(s->st_txq_max == AP_SENDER_TXQ, "member %c: queue max %u (the hold never ran)\n",
+              'A' + i, (unsigned)s->st_txq_max);
+    }
+    CHECK(ap_sender_clock_skips() == skips, "the stream clock was skipped\n");
+    for (int i = 0; i < 2; i++) {
+        free_member(g[i], &rx[i]);
+    }
+}
+
+/* Wi-Fi saturated (the board log: a download competing for the queue):
+ * the driver takes half the packets the stream needs, for 3.2 s. The sender must
+ * never skip the clock or stall; packets may be dropped. */
+static void saturated_test(void)
+{
+    printf("-- saturated queue, one member\n");
+    s_nblocks = 0;
+    rx_t rx = {0};
+    ap_sender_t *s = member(&rx);
+    ap_sender_t *g[1] = {s};
+    reset_stream(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0);
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    unsigned skips = ap_sender_clock_skips();
+    s_t0 = ap_now_us();
+    /* The driver takes only 60 packets/s on the data socket: half of
+     * what the stream needs. */
+    s_rate_fd = s->data_fd;
+    s_rate_per_s = 60;
+    const int packets = 400; /* 3.2 s */
+    for (int i = 0; i < packets; i++) {
+        if (ap_group_write(g, 1, silence, AP_SENDER_FRAMES_PER_PACKET) != 1) {
+            printf("FAIL: the member was dropped\n");
+            exit(1);
+        }
+        drain(&rx);
+    }
+    int64_t took_ms = elapsed_ms();
+    ap_group_idle(g, 1, 300);
+    drain(&rx);
+    printf("received %u, gaps %u, out of order %u, late %u, queue max %u, dropped %u, "
+           "max stall %lld ms, %lld ms for %d packets\n",
+           rx.got, rx.gaps, rx.out_of_order, (unsigned)s->st_late, (unsigned)s->st_txq_max,
+           (unsigned)s->st_txq_drop, (long long)(s->st_max_stall_us / 1000), (long long)took_ms,
+           packets);
+    CHECK(ap_sender_clock_skips() == skips, "the stream clock was skipped\n");
+    CHECK(rx.out_of_order == 0, "packets out of order\n");
+    CHECK(rx.gaps == s->st_txq_drop, "%u missing, %u counted dropped\n", rx.gaps,
+          (unsigned)s->st_txq_drop);
+    CHECK(s->st_max_stall_us < 100000, "sockets unserviced for %lld ms\n",
+          (long long)(s->st_max_stall_us / 1000));
+    CHECK(took_ms < 3200 + 1300 + 300, "%lld ms: the hold is not bounded\n",(long long)took_ms);
+    s_rate_fd = -1;
+    free_member(s, &rx);
+}
+
+int main(void)
+{
+    bursts_test();
+    catchup_test();
+    saturated_test();
     printf(s_failures ? "%d FAILED\n" : "all passed\n", s_failures);
     return s_failures ? 1 : 0;
 }

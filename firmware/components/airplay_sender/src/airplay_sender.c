@@ -631,7 +631,7 @@ static void handle_timing(ap_sender_t *s)
     put_be32(resp + 28, (uint32_t)now);
     /* Not queued: a late reply would carry a stale time. The receiver asks
      * again. */
-    if (flen == sizeof(from) && udp_send(s->timing_fd, &from, resp, sizeof(resp)) != 0) {
+    if (udp_send(s->timing_fd, &from, resp, sizeof(resp)) != 0) {
         s->st_timing_fail++;
     }
 }
@@ -711,7 +711,7 @@ static void handle_control(ap_sender_t *s)
     struct sockaddr_in from;
     socklen_t flen = sizeof(from);
     ssize_t n = recvfrom(s->control_fd, req, sizeof(req), 0, (struct sockaddr *)&from, &flen);
-    if (n < 8 || (req[1] & 0x7F) != 0x55 || flen != sizeof(from)) {
+    if (n < 8 || (req[1] & 0x7F) != 0x55) {
         return;
     }
     uint16_t lost = get_be16(req + 4);
@@ -806,7 +806,6 @@ static void service_aux(ap_sender_t *s, int timeout_ms)
     if (s->events.fd >= 0 && FD_ISSET(s->events.fd, &rfds)) {
         handle_events(s);
     }
-    s->st_late += flush_tx(s);
 }
 
 /* 0, or the errno (the caller tries again soon). */
@@ -1112,6 +1111,31 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
             }
         }
         due = l->stream_start_us + (int64_t)(l->frames_sent * 1000000ULL / AP_SENDER_SAMPLE_RATE);
+    }
+    /* Every member's transmit queue is full: the Wi-Fi driver is what holds
+     * things up (typically while catching up after a stall). Making more
+     * packets would only drop the oldest, which are due soonest, so wait for
+     * room, serving the sockets. Bounded so the oldest queued packet is
+     * still ahead of playout (2.5 s lead - 1 s of queue - 0.3 s: 1.2 s
+     * behind at most), which is also well short of the clock skip. Past
+     * that, or if only some members are full, packets are made on time and
+     * a full queue drops its oldest (the receiver asks for it again). */
+    const int64_t max_hold = (int64_t)(LATENCY_FRAMES - AP_SENDER_TXQ * AP_SENDER_FRAMES_PER_PACKET) *
+                                 1000000 / AP_SENDER_SAMPLE_RATE -
+                             300000;
+    for (;;) {
+        bool all_full = true;
+        for (size_t i = 0; i < n && all_full; i++) {
+            if (ss[i] && ss[i]->connected && ss[i]->txq_len < AP_SENDER_TXQ) {
+                all_full = false;
+            }
+        }
+        if (!all_full || ap_now_us() - due >= max_hold) {
+            break;
+        }
+        if (service_group(ss, n, ap_now_us() + TX_RETRY_US) == 0) {
+            return 0;
+        }
     }
     if (service_group(ss, n, due) == 0) {
         return 0;
