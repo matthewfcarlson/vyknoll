@@ -64,6 +64,11 @@ void cache_set_water(int high_pct, int low_pct, int reserve_mb);
 void cache_housekeep_now();
 void cache_print_water(void (*print)(const char *fmt, ...));
 
+// Deletes one file from the cache directory (console "cache rm"), unless it
+// belongs to the album being played, is queued or is open. 0 deleted,
+// 1 kept (in use), -1 no such file or a bad name.
+int cache_remove(const char *name);
+
 // Cache key for url (also the file name).
 std::string cache_key(const char *url);
 

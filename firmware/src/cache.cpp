@@ -62,6 +62,10 @@ struct Entry {
 SemaphoreHandle_t s_lock;
 std::vector<Entry *> s_entries; // tracks in use; idle ones are pruned
 std::deque<Entry *> s_queue;    // download order
+// Every track of the album last given to cache_want, cached or not: its
+// cached tracks are not queued, but eviction must keep them too (it once
+// deleted the rest of the album to make room for its first track).
+std::vector<std::string> s_album_keys;
 Entry *s_downloading;
 volatile bool s_preempt;
 constexpr int HEAD_TRACKS = 2; // while playing, the next tracks get a head start early
@@ -120,6 +124,32 @@ bool card_space(uint64_t *total, uint64_t *free_bytes)
 
 void evict_until_free(uint64_t want);
 
+// Deletes a complete track file unless it belongs to the album being
+// played, is queued for download or is open for reading. Returns whether
+// it was deleted.
+bool remove_unless_busy(const std::string &name)
+{
+    Lock lock;
+    bool busy = std::find(s_album_keys.begin(), s_album_keys.end(), name) != s_album_keys.end() ||
+                std::any_of(s_queue.begin(), s_queue.end(),
+                            [&](const Entry *e) { return e->key == name; }) ||
+                std::any_of(s_entries.begin(), s_entries.end(),
+                            [&](const Entry *e) { return e->key == name && e->readers > 0; });
+    if (busy) {
+        return false;
+    }
+    if (unlink((std::string(CACHE_DIR) + "/" + name).c_str()) != 0) {
+        return false;
+    }
+    for (Entry *e : s_entries) {
+        if (e->key == name) {
+            e->complete = false;
+            e->have = 0;
+        }
+    }
+    return true;
+}
+
 // Frees space until RESERVE_BYTES + need are free (on demand, before a
 // download).
 void make_room(int64_t need)
@@ -127,8 +157,8 @@ void make_room(int64_t need)
     evict_until_free(RESERVE_BYTES + (need > 0 ? (uint64_t)need : 0));
 }
 
-// Deletes the least recently used complete tracks that are not queued or
-// open until `want` bytes are free.
+// Deletes the least recently used complete tracks that are not in use (see
+// remove_unless_busy) until `want` bytes are free.
 void evict_until_free(uint64_t want)
 {
     uint64_t total = 0, free_bytes = 0;
@@ -162,27 +192,12 @@ void evict_until_free(uint64_t want)
         if (free_bytes >= want) {
             break;
         }
-        {
-            Lock lock;
-            bool busy = std::any_of(s_queue.begin(), s_queue.end(),
-                                    [&](const Entry *e) { return e->key == v.name; }) ||
-                        std::any_of(s_entries.begin(), s_entries.end(), [&](const Entry *e) {
-                            return e->key == v.name && e->readers > 0;
-                        });
-            if (busy) {
-                continue;
-            }
-            for (Entry *e : s_entries) {
-                if (e->key == v.name) {
-                    e->complete = false;
-                    e->have = 0;
-                }
-            }
+        if (!remove_unless_busy(v.name)) {
+            continue;
         }
-        if (unlink((std::string(CACHE_DIR) + "/" + v.name).c_str()) == 0) {
-            ESP_LOGI(TAG, "evicted %s (%ld KB)", v.name.c_str(), (long)(v.size / 1024));
-            free_bytes += (uint64_t)v.size;
-        }
+        ESP_LOGI(TAG, "evicted %s (%ld KB, last used %ld)", v.name.c_str(), (long)(v.size / 1024),
+                 (long)v.mtime);
+        free_bytes += (uint64_t)v.size;
     }
 }
 
@@ -738,6 +753,18 @@ void cache_set_water(int high_pct, int low_pct, int reserve_mb)
     RESERVE_BYTES = (uint64_t)reserve_mb << 20;
 }
 
+int cache_remove(const char *name)
+{
+    if (strchr(name, '/') || name[0] == '.' || name[0] == 0) {
+        return -1;
+    }
+    struct stat st;
+    if (stat((std::string(CACHE_DIR) + "/" + name).c_str(), &st) != 0) {
+        return -1;
+    }
+    return remove_unless_busy(name) ? 0 : 1;
+}
+
 void cache_housekeep_now()
 {
     s_housekeep_now = true;
@@ -840,10 +867,12 @@ void cache_want(const std::vector<std::string> &urls, int from)
         q->prefill = false;
     }
     s_queue.clear(); // the album being played replaces any prefill
+    s_album_keys.clear();
     size_t n = urls.size();
     size_t count = n < (size_t)CACHE_WANT_MAX ? n : (size_t)CACHE_WANT_MAX;
     for (size_t i = 0; i < count; i++) {
         Entry *e = entry_for(urls[((size_t)from + i) % n].c_str());
+        s_album_keys.push_back(e->key);
         e->fails = 0;
         e->prefill = false;
         if (!e->complete) {
