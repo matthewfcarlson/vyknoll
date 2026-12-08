@@ -25,6 +25,9 @@ struct PlexAlbum {
     std::string key; // ratingKey
     std::string title;
     std::string artist;
+    // Cover: /library/metadata/<key>/thumb/<v> for an album,
+    // /playlists/<key>/composite/<v> for a playlist, or "".
+    std::string thumb;
 };
 
 bool plex_configured();
