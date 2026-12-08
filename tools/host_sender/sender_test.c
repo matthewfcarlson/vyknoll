@@ -17,7 +17,7 @@
  * or at a backed-off retransmit, so the sender has to leave room for it);
  * answers held back for 12 s while sends are refused do not lose the member;
  * a receiver that goes silent is still dropped after about 10 s.
- * AP_TEST_QUICK=1 skips these (they take about 45 s). */
+ * AP_TEST_QUICK=1 skips these (they take about 75 s). */
 
 #include <errno.h>
 #include <stdbool.h>
@@ -97,9 +97,12 @@ static bool shared_fd(int fd)
     return false;
 }
 
+static int64_t s_tcp_refuse_to_ms; /* every TCP attempt refused until then */
+
 static bool tcp_slot(void)
 {
-    return ap_now_us() - s_sh_last_udp_us >= 1000000 / s_shared_rate;
+    return elapsed_ms() >= s_tcp_refuse_to_ms &&
+           ap_now_us() - s_sh_last_udp_us >= 1000000 / s_shared_rate;
 }
 
 static void tcp_release(tcp_hold_t *t)
@@ -740,20 +743,72 @@ static void priority_test(void)
     keepalive_free(g, rx, rr, 2);
 }
 
-/* Every UDP send refused for 12 s, and the receiver's answers held back as
- * long (the request stuck in lwIP, or the receiver slow). The receiver
- * still sends timing requests: the member must survive. */
-static void withheld_test(void)
+/* The first 8 s of TCP attempts all refused (the keep-alives pile up in
+ * lwIP), then the saturated queue as above: the sender must keep writing,
+ * since each write retries what is stuck, and get through soon after,
+ * not at lwIP's backed-off retransmit. */
+static void tcp_refused_test(void)
 {
-    printf("-- keep-alive answers held back for 12 s while sends are refused\n");
+    printf("-- keep-alive after 8 s of refused TCP sends\n");
     rx_t rx[1] = {0};
     rtsp_rx_t rr[1] = {0};
     ap_sender_t *g[1];
     keepalive_setup(g, rx, rr, 1);
-    block(g[0]->data_fd, 1000, 13000);
-    block(g[0]->control_fd, 1000, 13000);
-    block(g[0]->timing_fd, 1000, 13000);
+    s_shared[s_nshared++] = g[0]->data_fd;
+    s_shared[s_nshared++] = g[0]->control_fd;
     rr[0].timing = true;
+    s_sh_tokens = 0;
+    s_sh_tokens_us = ap_now_us();
+    s_shared_rate = 60;
+    s_tcp_refuse_to_ms = 8000;
+    unsigned first_after = 0;
+    int64_t first_after_ms = -1;
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    int64_t dropped = -1;
+    while (elapsed_ms() < 12000 && dropped < 0) {
+        if (ap_group_write(g, 1, silence, AP_SENDER_FRAMES_PER_PACKET) != 1) {
+            dropped = elapsed_ms();
+        }
+        drain(&rx[0]);
+        rtsp_serve(&rr[0], g[0]);
+        tcp_pump();
+        if (first_after_ms < 0 && rr[0].requests > first_after) {
+            if (elapsed_ms() >= 8000) {
+                first_after_ms = elapsed_ms();
+            }
+            first_after = rr[0].requests;
+        }
+    }
+    printf("%u requests reached the receiver, the first after the refusals at %lld ms; "
+           "%u answered, TCP refused %u times\n",
+           rr[0].requests, (long long)first_after_ms, rr[0].answered, s_tcp[0].refused);
+    CHECK(dropped < 0, "the member was dropped at %lld ms\n", (long long)dropped);
+    CHECK(first_after_ms >= 8000 && first_after_ms < 10000,
+          "keep-alives got through at %lld ms (refusals ended at 8000)\n",
+          (long long)first_after_ms);
+    s_tcp_refuse_to_ms = 0;
+    keepalive_free(g, rx, rr, 1);
+}
+
+/* Answers held back 12 s. Two cases, one rule each: every UDP send refused
+ * meanwhile and the receiver sends nothing else (congested time does not
+ * count); or no congestion but timing requests keep coming (a receiver
+ * still heard gets 30 s). The member must survive both. */
+static void withheld_test(bool congested_link, bool timing)
+{
+    printf("-- keep-alive answers held back for 12 s, %s, %s\n",
+           congested_link ? "every send refused" : "no congestion",
+           timing ? "timing requests heard" : "nothing else heard");
+    rx_t rx[1] = {0};
+    rtsp_rx_t rr[1] = {0};
+    ap_sender_t *g[1];
+    keepalive_setup(g, rx, rr, 1);
+    if (congested_link) {
+        block(g[0]->data_fd, 1000, 13000);
+        block(g[0]->control_fd, 1000, 13000);
+        block(g[0]->timing_fd, 1000, 13000);
+    }
+    rr[0].timing = timing;
     rr[0].hold_from_ms = 1000;
     rr[0].hold_to_ms = 13000;
     int64_t dropped = keepalive_run(g, rx, rr, 1, 16000);
@@ -763,6 +818,26 @@ static void withheld_test(void)
     CHECK(dropped < 0, "the member was dropped at %lld ms\n", (long long)dropped);
     CHECK(rr[0].answered >= 6, "only %u answers\n", rr[0].answered);
     keepalive_free(g, rx, rr, 1);
+}
+
+/* The millisecond stamps wrap every 49.7 days: stale ones must not read as
+ * a quiet or as congestion, whatever the uptime. */
+static void wrap_test(void)
+{
+    printf("-- stale quiet and congestion stamps\n");
+    uint32_t saved_quiet = s_quiet_until_ms, saved_refused = s_refused_ms;
+    s_quiet_until_ms = now_ms() + 0x40000000u;
+    s_refused_ms = now_ms() - 0x40000000u;
+    CHECK(!tx_quiet(), "a quiet 12 days ahead holds audio back\n");
+    CHECK(!congested(), "a refusal 12 days ago counts as congestion\n");
+    s_quiet_until_ms = now_ms() - 0x80000000u;
+    s_refused_ms = now_ms() + 5;
+    CHECK(!tx_quiet() && !congested(), "stamps half a wrap away count\n");
+    s_quiet_until_ms = now_ms() + RTSP_QUIET_MS;
+    note_refused();
+    CHECK(tx_quiet() && congested(), "a current quiet or refusal is not seen\n");
+    s_quiet_until_ms = saved_quiet;
+    s_refused_ms = saved_refused;
 }
 
 /* A receiver that is gone: no answers, no timing requests, no congestion.
@@ -849,9 +924,12 @@ int main(int argc, char **argv)
     bursts_test();
     catchup_test();
     saturated_test();
+    wrap_test();
     if (!getenv("AP_TEST_QUICK")) {
         priority_test();
-        withheld_test();
+        tcp_refused_test();
+        withheld_test(true, false);
+        withheld_test(false, true);
         dead_test();
     }
     printf(s_failures ? "%d FAILED\n" : "all passed\n", s_failures);

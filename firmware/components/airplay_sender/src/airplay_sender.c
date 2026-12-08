@@ -76,18 +76,21 @@ static const char *TAG = "ap_sender";
  * queue full, and the request never leaves: "no answer to feedback for
  * 10 s".
  *
- * So before an RTSP write while the driver has been refusing sends, audio
- * and resends stop for RTSP_QUIET_MS (every member: the queue is shared) to
- * let the driver free a few buffers, and the write (which runs tcp_output
- * at once) finds room. A keep-alive that goes unanswered while congested is
- * followed by another sooner, since each write retries the stuck segment.
- * Only a lock-free timestamp is shared, as connections are set up from
- * other tasks while the player streams. */
+ * (That is read from the lwIP source; the host test models it, the board
+ * has not shown it directly.)
+ *
+ * So before an RTSP write while the driver has been refusing sends, audio,
+ * resends and syncs stop for RTSP_QUIET_MS (every member: the queue is
+ * shared) to let the driver free a few buffers, and the write (which runs
+ * tcp_output at once) finds room. A keep-alive that goes unanswered while
+ * congested is followed by another sooner, since each write retries the
+ * stuck segment. Only lock-free timestamps are shared, as connections are
+ * set up from other tasks while the player streams. */
 #define CONGESTED_MS 1000   /* a send refused this recently: congested */
-#define RTSP_QUIET_MS 20    /* audio held back before an RTSP write */
+#define RTSP_QUIET_MS 25    /* audio held back before an RTSP write */
+#define RTSP_QUIET_WRITE_MS 5 /* a keep-alive is written in its quiet's last ms */
 #define FEEDBACK_US 2000000 /* keep-alive interval */
 #define FEEDBACK_RETRY_US 1000000 /* while one is unanswered and congested */
-#define MAX_OUTSTANDING 4   /* unanswered keep-alives before we stop adding */
 
 /* A member is lost when its receiver stops answering:
  *  - no RTSP answer for 10 s of serviced time that was not congested, and
@@ -102,20 +105,33 @@ static const char *TAG = "ap_sender";
 #define LIVE_MAX_US 60000000LL
 #define LIVE_STEP_MAX_US 200000 /* longest gap between passes that counts */
 
+/* Millisecond stamps that wrap every 49.7 days: each is only compared
+ * within its short window, so a stale one never reads as current. */
 static volatile uint32_t s_refused_ms;    /* last send the driver refused (0: none) */
 static volatile uint32_t s_quiet_until_ms; /* audio held back until then */
 
 static uint32_t now_ms(void) { return (uint32_t)(ap_now_us() / 1000); }
 
-static void note_refused(void) { s_refused_ms = now_ms() | 1; }
+static void note_refused(void)
+{
+    uint32_t t = now_ms();
+    s_refused_ms = t ? t : 1; /* 0 means never */
+}
 
 static bool congested(void)
 {
     uint32_t r = s_refused_ms;
-    return r && (int32_t)(now_ms() - r) < CONGESTED_MS;
+    return r && now_ms() - r < CONGESTED_MS;
 }
 
-static bool tx_quiet(void) { return (int32_t)(s_quiet_until_ms - now_ms()) > 0; }
+/* How long the current quiet has left, in ms (0: none). */
+static uint32_t quiet_left_ms(void)
+{
+    uint32_t left = s_quiet_until_ms - now_ms();
+    return left - 1 < RTSP_QUIET_MS ? left : 0;
+}
+
+static bool tx_quiet(void) { return quiet_left_ms() > 0; }
 
 typedef struct {
     uint16_t seq;
@@ -376,11 +392,20 @@ static bool rtsp_quiet_wait(ap_sender_t *s)
     return true;
 }
 
-/* How long the current quiet has left, in us (0 if none). */
-static int64_t quiet_left_us(void)
+static int64_t quiet_left_us(void) { return (int64_t)quiet_left_ms() * 1000; }
+
+/* Room in lwIP's send buffer (5.7 KB) for another request. Requests stuck
+ * behind a full Wi-Fi queue pile up there, and once it is full a blocking
+ * send() would stop the stream. lwIP reports a socket writable while more
+ * than about half the buffer is free, which fits any request we send while
+ * streaming. */
+static bool rtsp_writable(const ap_sender_t *s)
 {
-    int32_t ms = (int32_t)(s_quiet_until_ms - now_ms());
-    return ms > 0 ? (int64_t)ms * 1000 : 0;
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(s->rtsp.fd, &wfds);
+    struct timeval tv = {0, 0};
+    return select(s->rtsp.fd + 1, NULL, &wfds, NULL, &tv) > 0;
 }
 
 /* ---------------------------------------------------------------- RTSP */
@@ -536,11 +561,11 @@ static int rtsp(ap_sender_t *s, const char *method, const char *uri, const char 
 static int rtsp_async(ap_sender_t *s, const char *headers, const char *content_type,
                       const uint8_t *body, size_t len)
 {
-    /* Requests stuck behind a full Wi-Fi queue pile up in lwIP's send buffer
-     * (5.7 KB); once it is full, send() would block the stream. */
-    if (s->outstanding >= MAX_OUTSTANDING) {
-        AP_LOGW(TAG, "%s: %d requests unanswered, SET_PARAMETER skipped", s->remote_ip,
-                s->outstanding);
+    if (!rtsp_writable(s)) {
+        /* Lost, not queued: the callers send these again on the next change
+         * or track. -1 here does not mean the session failed. */
+        AP_LOGW(TAG, "%s: send buffer full (%d requests unanswered), SET_PARAMETER skipped",
+                s->remote_ip, s->outstanding);
         return -1;
     }
     s->send_only = true;
@@ -1064,20 +1089,22 @@ static int keepalive(ap_sender_t *s, int64_t now)
         return -1;
     }
     if (now >= s->next_feedback_us) {
-        if (s->outstanding >= MAX_OUTSTANDING) {
-            /* Enough in flight: more would only fill lwIP's send buffer. */
-            s->next_feedback_us = now + FEEDBACK_US;
+        if (!rtsp_writable(s)) {
+            /* lwIP's send buffer is half full of requests it could not send
+             * yet: another would risk blocking the stream. */
+            s->next_feedback_us = now + FEEDBACK_RETRY_US;
             return 0;
         }
         if (congested() && !s->quiet_granted) {
-            /* Hold audio back first and write once the driver has room:
-             * on the first pass after the quiet ends, before anything is
-             * sent (members that write at the same time all find room). */
+            /* Hold audio back first and write once the driver has had time
+             * to free some room: near the end of the quiet, while nothing
+             * else is sent yet (members writing at the same time all find
+             * room). */
             s_quiet_until_ms = now_ms() + RTSP_QUIET_MS;
             s->quiet_granted = true;
             return 0;
         }
-        if (s->quiet_granted && tx_quiet()) {
+        if (s->quiet_granted && quiet_left_ms() > RTSP_QUIET_WRITE_MS) {
             return 0;
         }
         s->send_only = true;
@@ -1151,12 +1178,16 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
             s->st_late += flush_tx(s);
             now = ap_now_us();
             int64_t until_sync = s->next_sync_us - now;
+            if (tx_quiet() && until_sync < quiet_left_us()) {
+                until_sync = quiet_left_us(); /* syncs wait for the quiet to end */
+            }
             if (s->remote_control_port && until_sync < wait) {
                 wait = until_sync < 0 ? 0 : until_sync;
             }
-            /* A keep-alive waiting for a quiet is due when it ends. */
-            int64_t until_feedback =
-                s->quiet_granted ? quiet_left_us() : s->next_feedback_us - now;
+            /* A keep-alive waiting for its quiet is due near the end of it. */
+            int64_t until_feedback = s->quiet_granted
+                                         ? quiet_left_us() - RTSP_QUIET_WRITE_MS * 1000
+                                         : s->next_feedback_us - now;
             if (s->rtsp.fd >= 0 && until_feedback < wait) {
                 wait = until_feedback < 0 ? 0 : until_feedback;
             }
@@ -1205,15 +1236,18 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
             }
             if (s->rtsp.fd >= 0 && FD_ISSET(s->rtsp.fd, &rfds)) {
                 /* Answers to keep-alives, or the receiver closing the
-                 * connection. */
+                 * connection. Every complete answer: those that came in the
+                 * same read would otherwise wait in the buffer for more data. */
                 ap_msg_t msg;
-                int r = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg, 0);
+                int r;
+                while ((r = ap_conn_read_message(&s->rtsp, s->resp_buf, sizeof(s->resp_buf), &msg,
+                                                 0)) == 0) {
+                    answered(s, true);
+                    s->st_fb_answered++;
+                }
                 if (r < 0) {
                     AP_LOGE(TAG, "%s closed the connection", s->remote_ip);
                     drop_member(s);
-                } else if (r == 0) {
-                    answered(s, true);
-                    s->st_fb_answered++;
                 }
             }
         }
