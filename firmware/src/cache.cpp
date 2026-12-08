@@ -476,9 +476,11 @@ void housekeeping()
     }
 }
 
+uint8_t *s_wbuf; // WRITE_CHUNK, allocated by cache_init
+
 void download_task(void *)
 {
-    uint8_t *wbuf = static_cast<uint8_t *>(heap_caps_malloc(WRITE_CHUNK, MALLOC_CAP_DMA));
+    uint8_t *wbuf = s_wbuf;
     for (;;) {
         Entry *e = nullptr;
         {
@@ -799,7 +801,18 @@ bool cache_init()
         ESP_LOGE(TAG, "cannot create %s", CACHE_DIR);
         return false;
     }
-    s_lock = xSemaphoreCreateMutex();
+    // cache_init can run late (the card mounted on a background retry), when
+    // internal RAM is short: without this buffer there is no cache.
+    if (!s_wbuf) {
+        s_wbuf = static_cast<uint8_t *>(heap_caps_malloc(WRITE_CHUNK, MALLOC_CAP_DMA));
+    }
+    if (!s_wbuf) {
+        ESP_LOGE(TAG, "no internal RAM for the write buffer: no cache");
+        return false;
+    }
+    if (!s_lock) {
+        s_lock = xSemaphoreCreateMutex();
+    }
     if (psram_task(download_task, "cache_dl", 6 * 1024, nullptr, 4, &s_task, 0) !=
         pdPASS) {
         return false;

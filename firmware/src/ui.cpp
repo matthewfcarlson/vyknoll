@@ -751,16 +751,16 @@ void refresh(lv_timer_t *)
     // Connecting shows what is coming: "Loading" (and the title, if the
     // play came from the screen) while the track list is fetched, then the
     // album once it is known.
-    bool connecting = st.state == PlayerState::Connecting &&
-                      (st.album[0] || st.loading || st.pending_title[0]);
+    bool connecting = st.state == PlayerState::Connecting;
     Layout layout = active ? PLAYING : connecting ? CONNECTING : IDLE;
 
     apply_layout(layout);
     art_request(layout != IDLE ? st.art : "");
     if (layout == CONNECTING) {
         const char *title = st.album[0] ? st.album : st.pending_title;
-        const char *placeholder = st.loading ? "Loading..." : "Connecting...";
-        set_text(s_title, title[0] ? title : placeholder);
+        std::string placeholder =
+            st.loading ? "Loading..." : std::string("Connecting to ") + st.receiver + "...";
+        set_text(s_title, title[0] ? title : placeholder.c_str());
         set_text(s_artist, st.artist);
         lv_label_set_text(s_album, "");
         std::string line;

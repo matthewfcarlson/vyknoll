@@ -44,13 +44,17 @@ static sdmmc_card_t *s_card;
 namespace {
 
 constexpr uint32_t DMA_CAPS = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
-constexpr size_t SECTOR_MARGIN = 4096; // two bounce buffers and then some
+constexpr size_t SECTOR_MARGIN = 2048; // a sector read takes about 1.1 KB
 constexpr size_t SPI_MARGIN = 256;
+constexpr size_t PLENTY = 16 * 1024;
 constexpr int WAIT_MS = 1000;
 
 bool dma_room(size_t bytes)
 {
-    return heap_caps_get_largest_free_block(DMA_CAPS) >= bytes;
+    // The free total is cheap; the largest block walks the heap with its
+    // lock held, so only when memory is short.
+    return heap_caps_get_free_size(DMA_CAPS) >= PLENTY ||
+           heap_caps_get_largest_free_block(DMA_CAPS) >= bytes;
 }
 
 // Waits up to WAIT_MS for `bytes` of internal DMA memory in one block.
@@ -149,11 +153,13 @@ esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t *card, const void *src, size_t
 //   - CS high, 80 clocks (the power-up sequence);
 //   - CS low, ~1100 bytes of 0xFF: clocks out an unfinished read block (512
 //     bytes + CRC, twice over) and waits out a busy card;
-//   - the Stop Tran token (0xFD) ends an unfinished multi-block write, then
-//     CMD12 (STOP_TRANSMISSION) ends an unfinished multi-block read; each
-//     followed by 0xFF until the card stops holding MISO low (busy);
+//   - from the second attempt on: the Stop Tran token (0xFD) ends an
+//     unfinished multi-block write, then CMD12 (STOP_TRANSMISSION) ends an
+//     unfinished multi-block read; each followed by 0xFF until the card
+//     stops holding MISO low (busy). (Only idle bits on the first attempt,
+//     the normal boot, where the card is healthy.)
 //   - CS high, 80 more clocks.
-// A card in the idle state takes all of this as noise or an illegal
+// A card in the idle state takes all of this as idle bits or an illegal
 // command, and the driver's CMD0 follows. The LCD's CS stays high so the
 // panel (which shares SCK/MOSI) ignores it.
 
@@ -194,7 +200,7 @@ bool bb_wait_idle(int timeout_ms)
     return false;
 }
 
-void card_reset_pins()
+void card_reset_pins(bool stop_commands)
 {
     gpio_config_t out = {};
     out.pin_bit_mask = (1ULL << PIN_SCK) | (1ULL << PIN_MOSI) | (1ULL << PIN_CS) | (1ULL << BOARD_LCD_CS);
@@ -217,16 +223,18 @@ void card_reset_pins()
     for (int i = 0; i < 1100; i++) {
         bb_byte(0xFF);
     }
-    bb_wait_idle(500);
-    bb_byte(0xFD); // Stop Tran (multi-block write)
-    bb_byte(0xFF);
     bool idle = bb_wait_idle(500);
-    static const uint8_t CMD12[] = {0x4C, 0x00, 0x00, 0x00, 0x00, 0x61};
-    for (uint8_t b : CMD12) {
-        bb_byte(b);
+    if (stop_commands) {
+        bb_byte(0xFD); // Stop Tran (multi-block write)
+        bb_byte(0xFF);
+        idle = bb_wait_idle(500);
+        static const uint8_t CMD12[] = {0x4C, 0x00, 0x00, 0x00, 0x00, 0x61};
+        for (uint8_t b : CMD12) {
+            bb_byte(b);
+        }
+        bb_byte(0xFF); // stuff byte after CMD12
+        idle = bb_wait_idle(500) && idle;
     }
-    bb_byte(0xFF); // stuff byte after CMD12
-    idle = bb_wait_idle(500) && idle;
     gpio_set_level(PIN_CS, 1);
     for (int i = 0; i < 10; i++) {
         bb_byte(0xFF);
@@ -238,7 +246,7 @@ void card_reset_pins()
 
 bool mount_once(int attempt)
 {
-    card_reset_pins();
+    card_reset_pins(attempt > 1);
     gpio_set_pull_mode(PIN_MISO, GPIO_PULLUP_ONLY);
     gpio_set_pull_mode(PIN_CS, GPIO_PULLUP_ONLY);
 
@@ -343,7 +351,10 @@ void storage_retry_in_background(bool (*busy)(), void (*on_mounted)())
     s_retry_busy = busy;
     s_retry_mounted = on_mounted;
     // Only SD and GPIO work (no flash): its stack can be in PSRAM.
-    psram_task(retry_task, "sd_retry", 4096, nullptr, 2, nullptr, tskNO_AFFINITY);
+    // A mount, cache_init and prefill_start: app_main did those on 16 KB.
+    // Core 0: the SPI interrupt goes where the bus is set up, and core 1
+    // belongs to the player.
+    psram_task(retry_task, "sd_retry", 10 * 1024, nullptr, 2, nullptr, 0);
 }
 
 bool storage_mounted()
