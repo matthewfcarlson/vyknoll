@@ -21,6 +21,11 @@ std::string settings_rooms_joined();
 int settings_volume();
 void settings_set_volume(int pct);
 
+// Quiet mode: seconds without music or touches before the screen goes
+// dark (0 = never). Default 60.
+int settings_quiet_seconds();
+void settings_set_quiet_seconds(int seconds);
+
 struct TagEntry {
     std::string uid;  // uppercase hex
     std::string path; // directory or file under /sdcard (or anything player_play accepts)

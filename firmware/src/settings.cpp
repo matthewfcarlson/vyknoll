@@ -147,6 +147,27 @@ void settings_set_volume(int pct)
     }
 }
 
+int settings_quiet_seconds()
+{
+    nvs_handle_t h;
+    int32_t v = 60;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_i32(h, "quiet", &v);
+        nvs_close(h);
+    }
+    return (int)v;
+}
+
+void settings_set_quiet_seconds(int seconds)
+{
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "quiet", seconds);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 std::string settings_tag_lookup(const char *uid)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);

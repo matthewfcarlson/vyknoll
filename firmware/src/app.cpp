@@ -8,6 +8,7 @@
 #include "nfc.h"
 #include "player.h"
 #include "settings.h"
+#include "ui.h"
 
 static const char *TAG = "app";
 
@@ -26,6 +27,7 @@ void app_tag_placed(const char *uid_hex)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_last_tag = uid_hex;
     xSemaphoreGive(s_lock);
+    ui_wake(); // even an unknown tag lights the screen (to learn it)
 
     std::string path = settings_tag_lookup(uid_hex);
     if (path.empty()) {

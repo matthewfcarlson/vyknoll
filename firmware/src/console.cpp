@@ -115,6 +115,7 @@ static void run(int argc, char **argv)
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
+               "screen:   quiet [seconds|off] (dark after that long idle; default 60)\n"
                "cache:    cache [water H L reserveMB | evict] (tracks; eviction test) | prefill [now] (state; now: start a pass)\n"
                "plex:     albums [n] (recently added) | playlists | album <plex:key|plex:playlist:key|url|path> (plays in the rooms; playlists shuffled)\n"
                "          plex off|on (act as if the server were down, to test offline play)\n"
@@ -227,6 +228,18 @@ static void run(int argc, char **argv)
     } else if (strcmp(c, "albums") == 0) {
         for (const auto &a : plex_recent_albums(argc > 1 ? atoi(argv[1]) : 20)) {
             printf("  %-12s %s - %s\n", plex_ref(a.key).c_str(), a.artist.c_str(), a.title.c_str());
+        }
+    } else if (strcmp(c, "quiet") == 0) {
+        if (argc >= 2) {
+            int secs = strcmp(argv[1], "off") == 0 ? 0 : atoi(argv[1]);
+            settings_set_quiet_seconds(secs);
+            ui_set_quiet_seconds(secs);
+        }
+        int q = settings_quiet_seconds();
+        if (q > 0) {
+            printf("screen goes dark after %d s without music or touches\n", q);
+        } else {
+            printf("quiet mode off\n");
         }
     } else if (strcmp(c, "playlists") == 0) {
         for (const auto &a : plex_playlists()) {

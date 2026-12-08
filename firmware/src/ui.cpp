@@ -61,6 +61,50 @@ lv_obj_t *s_room_list;
 
 int s_last_volume = -1;
 
+// Quiet mode: with nothing playing and no touch for a while, a black layer
+// covers the screen. The backlight cannot be switched on this board (R28
+// is not fitted), so dark is black pixels: lit, but nearly invisible. A
+// touch on the layer only wakes the screen; it does not reach the button
+// under it. Playback (a record placed) wakes it too.
+lv_obj_t *s_quiet;
+int s_quiet_seconds = 60;
+
+void wake()
+{
+    if (s_quiet && !lv_obj_has_flag(s_quiet, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(s_quiet, LV_OBJ_FLAG_HIDDEN);
+        lv_display_trigger_activity(nullptr);
+    }
+}
+
+void build_quiet()
+{
+    s_quiet = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_quiet);
+    lv_obj_set_size(s_quiet, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_quiet, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_quiet, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_quiet, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_quiet, LV_OBJ_FLAG_HIDDEN);
+    // Pressed, not clicked: wake at once; the press then ends on this layer.
+    lv_obj_add_event_cb(s_quiet, [](lv_event_t *) { wake(); }, LV_EVENT_PRESSED, nullptr);
+}
+
+void update_quiet(PlayerState state)
+{
+    bool busy = state == PlayerState::Playing || state == PlayerState::Paused ||
+                state == PlayerState::Connecting;
+    if (busy) {
+        wake();
+        return;
+    }
+    if (s_quiet_seconds > 0 && lv_obj_has_flag(s_quiet, LV_OBJ_FLAG_HIDDEN) &&
+        lv_display_get_inactive_time(nullptr) > (uint32_t)s_quiet_seconds * 1000) {
+        lv_obj_remove_flag(s_quiet, LV_OBJ_FLAG_HIDDEN);
+        lv_screen_load(s_main); // wake to the main screen, not a half-used picker
+    }
+}
+
 // Text as the label's font can draw it: characters the font has no glyph
 // for (CJK, emoji, combining accents of decomposed text) are left out rather
 // than drawn as boxes, and the spaces around them collapse.
@@ -686,6 +730,7 @@ void fmt_time(char *out, size_t len, uint32_t ms)
 void refresh(lv_timer_t *)
 {
     PlayerStatus st = player_status();
+    update_quiet(st.state);
     bool active = st.state == PlayerState::Playing || st.state == PlayerState::Paused;
     // Connecting shows what is coming once the album is known.
     bool connecting = st.state == PlayerState::Connecting && st.album[0];
@@ -754,6 +799,8 @@ void ui_start()
     build_main();
     build_rooms();
     build_albums();
+    build_quiet();
+    s_quiet_seconds = settings_quiet_seconds();
     lv_screen_load(s_main);
     refresh(nullptr);
     lv_timer_create(refresh, 500, nullptr);
@@ -780,6 +827,19 @@ void ui_set_art(uint16_t *pixels, int w, int h)
     }
     s_art_pixels = pixels;
     heap_caps_free(old);
+}
+
+void ui_set_quiet_seconds(int seconds)
+{
+    DisplayLock lock;
+    s_quiet_seconds = seconds;
+    wake();
+}
+
+void ui_wake()
+{
+    DisplayLock lock;
+    wake();
 }
 
 void ui_open_albums()
