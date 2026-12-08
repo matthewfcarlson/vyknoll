@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -425,8 +426,195 @@ void paint_tabs()
     }
 }
 
+// Covers at the left of the rows, loaded one at a time by a background
+// task while the list is on screen (rows in view first), from the SD card
+// or Plex (art_load). Each is 56x56 RGB565 with an alpha plane that rounds
+// its corners (LVGL's software renderer ignores an image's radius), 9.4 KB
+// of PSRAM, freed when the list is rebuilt or closed.
+constexpr int THUMB = 56;
+constexpr int THUMB_RADIUS = 10;
+constexpr int ROW_H = 72, ROW_GAP = 8;
+constexpr int MAX_THUMBS = 64; // the playlist count has no limit
+
+enum : uint8_t { THUMB_PENDING, THUMB_LOADING, THUMB_DONE };
+struct ThumbRow {
+    lv_obj_t *box; // placeholder frame
+    lv_obj_t *img; // the cover, once loaded
+    uint8_t state;
+};
+// Under DisplayLock. The rows array is in PSRAM; s_thumb_gen changes
+// whenever it is replaced, so a load that finishes late is dropped.
+ThumbRow *s_thumb_rows;
+int s_thumb_count;
+uint32_t s_thumb_gen;
+bool s_thumb_task;
+
+struct ThumbImage { // owned by its lv_image, freed when that is deleted
+    lv_image_dsc_t dsc;
+    uint8_t *px;
+};
+
+const std::vector<PlexAlbum> &shown_list()
+{
+    return s_show_playlists ? s_playlist_cache : s_album_cache;
+}
+
+// The list's rows are about to go (rebuilt or closed): forget them.
+void thumbs_reset()
+{
+    s_thumb_gen++;
+    heap_caps_free(s_thumb_rows);
+    s_thumb_rows = nullptr;
+    s_thumb_count = 0;
+}
+
+// The list closed: free the covers (the rows keep their placeholders; the
+// list is filled again when it opens).
+void thumbs_close()
+{
+    for (int i = 0; i < s_thumb_count; i++) {
+        if (s_thumb_rows[i].img) {
+            lv_obj_delete(s_thumb_rows[i].img);
+        }
+    }
+    thumbs_reset();
+}
+
+// Next row to load: the first pending one from the top of the view,
+// wrapping round. -1 when there is none or the list is not on screen.
+int next_thumb()
+{
+    if (!s_thumb_rows || lv_screen_active() != s_albums) {
+        return -1;
+    }
+    int first = lv_obj_get_scroll_y(s_album_list) / (ROW_H + ROW_GAP);
+    first = first < 0 ? 0 : first >= s_thumb_count ? s_thumb_count - 1 : first;
+    for (int k = 0; k < s_thumb_count; k++) {
+        int i = (first + k) % s_thumb_count;
+        if (s_thumb_rows[i].state == THUMB_PENDING) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// RGB565 THUMB x THUMB -> RGB565A8 with rounded, antialiased corners.
+uint8_t *round_corners(uint16_t *px)
+{
+    constexpr size_t N = (size_t)THUMB * THUMB;
+    auto *buf = static_cast<uint8_t *>(heap_caps_realloc(px, N * 3, MALLOC_CAP_SPIRAM));
+    if (!buf) {
+        heap_caps_free(px);
+        return nullptr;
+    }
+    uint8_t *alpha = buf + N * 2;
+    for (int y = 0; y < THUMB; y++) {
+        for (int x = 0; x < THUMB; x++) {
+            float cx = x + 0.5f, cy = y + 0.5f;
+            float dx = cx < THUMB_RADIUS ? THUMB_RADIUS - cx
+                       : cx > THUMB - THUMB_RADIUS ? cx - (THUMB - THUMB_RADIUS) : 0;
+            float dy = cy < THUMB_RADIUS ? THUMB_RADIUS - cy
+                       : cy > THUMB - THUMB_RADIUS ? cy - (THUMB - THUMB_RADIUS) : 0;
+            float a = THUMB_RADIUS + 0.5f - sqrtf(dx * dx + dy * dy);
+            alpha[y * THUMB + x] = a >= 1 ? 255 : a <= 0 ? 0 : (uint8_t)(a * 255);
+        }
+    }
+    return buf;
+}
+
+void show_thumb(ThumbRow &row, uint8_t *px)
+{
+    auto *ti = static_cast<ThumbImage *>(heap_caps_calloc(1, sizeof(ThumbImage), MALLOC_CAP_SPIRAM));
+    if (!ti) {
+        heap_caps_free(px);
+        return;
+    }
+    ti->px = px;
+    ti->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    ti->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    ti->dsc.header.w = THUMB;
+    ti->dsc.header.h = THUMB;
+    ti->dsc.header.stride = THUMB * 2; // of the RGB565 plane
+    ti->dsc.data_size = (uint32_t)THUMB * THUMB * 3;
+    ti->dsc.data = px;
+    row.img = lv_image_create(row.box);
+    lv_image_set_src(row.img, &ti->dsc);
+    lv_obj_add_event_cb(
+        row.img,
+        [](lv_event_t *e) {
+            auto *ti = static_cast<ThumbImage *>(lv_event_get_user_data(e));
+            lv_image_cache_drop(&ti->dsc);
+            heap_caps_free(ti->px);
+            heap_caps_free(ti);
+        },
+        LV_EVENT_DELETE, ti);
+}
+
+void thumbs_task(void *)
+{
+    for (;;) {
+        std::string thumb;
+        int idx;
+        uint32_t gen;
+        {
+            DisplayLock lock;
+            idx = next_thumb();
+            if (idx < 0) {
+                s_thumb_task = false; // decided under the lock: thumbs_start sees it
+                break;
+            }
+            s_thumb_rows[idx].state = THUMB_LOADING;
+            thumb = shown_list()[idx].thumb;
+            gen = s_thumb_gen;
+        }
+        uint16_t *px = art_load(thumb.c_str(), THUMB);
+        uint8_t *rgba = px ? round_corners(px) : nullptr;
+        DisplayLock lock;
+        if (gen == s_thumb_gen && s_thumb_rows) {
+            s_thumb_rows[idx].state = THUMB_DONE; // failed ones keep the placeholder
+            if (rgba) {
+                show_thumb(s_thumb_rows[idx], rgba);
+            }
+        } else {
+            heap_caps_free(rgba);
+        }
+    }
+    vTaskDeleteWithCaps(nullptr);
+}
+
+void thumbs_start()
+{
+    if (s_thumb_task || next_thumb() < 0) {
+        return;
+    }
+    s_thumb_task = true;
+    if (psram_task(thumbs_task, "thumbs", 6 * 1024, nullptr, 2, nullptr, 0) != pdPASS) {
+        s_thumb_task = false;
+    }
+}
+
+// A row's placeholder, which the cover covers once loaded.
+lv_obj_t *thumb_box(lv_obj_t *row)
+{
+    lv_obj_t *box = lv_obj_create(row);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, THUMB, THUMB);
+    lv_obj_set_pos(box, (ROW_H - THUMB) / 2, (ROW_H - THUMB) / 2);
+    lv_obj_set_style_radius(box, THUMB_RADIUS, 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(BG), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE); // taps go to the row
+    lv_obj_t *note = lv_label_create(box);
+    lv_label_set_text(note, s_show_playlists ? LV_SYMBOL_LIST : LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_font(note, &vk_font_20, 0);
+    lv_obj_set_style_text_color(note, lv_color_hex(MUTED), 0);
+    lv_obj_center(note);
+    return box;
+}
+
 void fill_albums()
 {
+    thumbs_reset(); // before the rows (and their covers) go
     paint_tabs();
     lv_obj_clean(s_album_list);
     const auto &list = s_show_playlists ? s_playlist_cache : s_album_cache;
@@ -439,9 +627,14 @@ void fill_albums()
         lv_obj_set_style_text_color(l, lv_color_hex(MUTED), 0);
         return;
     }
+    int thumbs = (int)list.size() < MAX_THUMBS ? (int)list.size() : MAX_THUMBS;
+    s_thumb_rows =
+        static_cast<ThumbRow *>(heap_caps_calloc(thumbs, sizeof(ThumbRow), MALLOC_CAP_SPIRAM));
+    s_thumb_count = s_thumb_rows ? thumbs : 0;
+    int index = 0;
     for (const auto &a : list) {
         lv_obj_t *row = lv_obj_create(s_album_list);
-        lv_obj_set_size(row, lv_pct(100), 72);
+        lv_obj_set_size(row, lv_pct(100), ROW_H);
         lv_obj_set_style_radius(row, 16, 0);
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_bg_color(row, lv_color_hex(SURFACE), 0);
@@ -450,26 +643,37 @@ void fill_albums()
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
 
+        lv_obj_t *box = thumb_box(row);
+        if (index < s_thumb_count) {
+            s_thumb_rows[index] = {box, nullptr, a.thumb.empty() ? THUMB_DONE : THUMB_PENDING};
+        }
+        index++;
+
+        // Text beside the cover.
+        constexpr int TX = ROW_H + 4, TW = 448 - TX - 16;
         lv_obj_t *title = lv_label_create(row);
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(title, 416, lv_font_get_line_height(&vk_font_20));
+        lv_obj_set_size(title, TW, lv_font_get_line_height(&vk_font_20));
         lv_obj_set_style_text_font(title, &vk_font_20, 0);
         set_text(title, a.title.c_str());
         lv_obj_set_style_text_color(title, lv_color_hex(TEXT), 0);
-        lv_obj_set_pos(title, 16, 12);
+        lv_obj_set_pos(title, TX, 12);
         lv_obj_t *artist = lv_label_create(row);
         lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(artist, 416, lv_font_get_line_height(&vk_font_14));
+        lv_obj_set_size(artist, TW, lv_font_get_line_height(&vk_font_14));
         lv_obj_set_style_text_font(artist, &vk_font_14, 0);
         set_text(artist, s_show_playlists ? (a.artist + "  " LV_SYMBOL_SHUFFLE "  shuffled").c_str()
                                           : a.artist.c_str());
         lv_obj_set_style_text_color(artist, lv_color_hex(MUTED), 0);
-        lv_obj_set_pos(artist, 16, 42);
+        lv_obj_set_pos(artist, TX, 42);
 
         char *key = row_data(a.key, a.title);
         lv_obj_add_event_cb(row, album_chosen, LV_EVENT_CLICKED, key);
         lv_obj_add_event_cb(
             row, [](lv_event_t *e) { free(lv_event_get_user_data(e)); }, LV_EVENT_DELETE, key);
+    }
+    if (lv_screen_active() == s_albums) {
+        thumbs_start(); // else when the screen loads
     }
 }
 
@@ -479,14 +683,30 @@ void albums_task(void *)
     auto *playlists = new std::vector<PlexAlbum>(plex_playlists());
     {
         DisplayLock lock;
-        if (!albums->empty()) {
+        // Rebuild only for a change: a rebuild drops the covers loaded so far.
+        auto same = [](const std::vector<PlexAlbum> &a, const std::vector<PlexAlbum> &b) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); i++) {
+                if (a[i].key != b[i].key || a[i].title != b[i].title ||
+                    a[i].artist != b[i].artist || a[i].thumb != b[i].thumb) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        bool changed = !s_browse_loaded;
+        if (!albums->empty() && !same(*albums, s_album_cache)) {
             s_album_cache = std::move(*albums);
+            changed = true;
         }
-        if (!playlists->empty()) {
+        if (!playlists->empty() && !same(*playlists, s_playlist_cache)) {
             s_playlist_cache = std::move(*playlists);
+            changed = true;
         }
         s_browse_loaded = true;
-        if (lv_screen_active() == s_albums) {
+        if (changed && lv_screen_active() == s_albums) {
             fill_albums();
         }
     }
@@ -556,6 +776,18 @@ void build_albums()
     lv_obj_set_flex_flow(s_album_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(s_album_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_album_list, LV_SCROLLBAR_MODE_OFF);
+
+    // Covers load only while the list is on screen.
+    lv_obj_add_event_cb(s_albums, [](lv_event_t *) { thumbs_start(); }, LV_EVENT_SCREEN_LOADED,
+                        nullptr);
+    lv_obj_add_event_cb(
+        s_albums,
+        [](lv_event_t *) {
+            if (lv_screen_active() != s_albums) { // not a reload of the same screen
+                thumbs_close();
+            }
+        },
+        LV_EVENT_SCREEN_UNLOADED, nullptr);
 }
 
 // ---------------------------------------------------------------- now playing

@@ -310,7 +310,7 @@ std::vector<PlexAlbum> plex_recent_albums(int count)
     const cJSON *m;
     cJSON_ArrayForEach(m, items(doc, "Metadata"))
     {
-        out.push_back({str(m, "ratingKey"), str(m, "title"), str(m, "parentTitle")});
+        out.push_back({str(m, "ratingKey"), str(m, "title"), str(m, "parentTitle"), str(m, "thumb")});
     }
     cJSON_Delete(doc);
     return out;
@@ -461,7 +461,8 @@ std::vector<PlexAlbum> plex_playlists()
         }
         char count[32];
         snprintf(count, sizeof(count), "%d track%s", n, n == 1 ? "" : "s");
-        out.push_back({std::string(PLAYLIST) + str(m, "ratingKey"), str(m, "title"), count});
+        out.push_back({std::string(PLAYLIST) + str(m, "ratingKey"), str(m, "title"), count,
+                       str(m, "composite")});
     }
     cJSON_Delete(doc);
     return out;

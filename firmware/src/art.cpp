@@ -25,33 +25,53 @@ static const char *TAG = "art";
 namespace {
 
 constexpr const char *ART_DIR = STORAGE_ROOT "/vyknoll/art";
-constexpr size_t MAX_JPEG = 256 * 1024;
 
 SemaphoreHandle_t s_lock;
 std::string s_wanted;  // thumb the UI should show
 bool s_task_running;
 
-// "/library/metadata/82189/thumb/1794182727" -> "a82189_1794182727_192.jpg"
-std::string file_name(const std::string &thumb)
+// Largest file accepted: a 192 px JPEG is about 20 KB, a 56 px one 3 KB.
+size_t max_jpeg(int size)
+{
+    return size > 64 ? 256 * 1024 : 64 * 1024;
+}
+
+// Cache file name, with the pixel size and "j" (fetched with format=jpeg:
+// files from before that may be PNGs, which TJpgDec cannot read).
+// "/library/metadata/82189/thumb/1794182727" -> "a82189_1794182727_192j.jpg"
+// "/playlists/1234/composite/1700000000"     -> "p1234_1700000000_56j.jpg"
+std::string file_name(const std::string &thumb, int size)
 {
     unsigned long key = 0, ver = 0;
-    sscanf(thumb.c_str(), "/library/metadata/%lu/thumb/%lu", &key, &ver);
+    char kind = 'a';
+    if (sscanf(thumb.c_str(), "/library/metadata/%lu/thumb/%lu", &key, &ver) != 2) {
+        kind = 'p';
+        if (sscanf(thumb.c_str(), "/playlists/%lu/composite/%lu", &key, &ver) != 2) {
+            kind = 'h'; // anything else: a hash of the path
+            uint32_t h = 2166136261u;
+            for (unsigned char c : thumb) {
+                h = (h ^ c) * 16777619u;
+            }
+            key = h;
+            ver = 0;
+        }
+    }
     char name[64];
-    snprintf(name, sizeof(name), "a%lu_%lu_%d.jpg", key, ver, ART_SIZE);
+    snprintf(name, sizeof(name), "%c%lu_%lu_%dj.jpg", kind, key, ver, size);
     return name;
 }
 
 // Reads a whole file into a PSRAM buffer.
-uint8_t *load_file(const std::string &path, size_t *len)
+uint8_t *load_file(const std::string &path, size_t max, size_t *len)
 {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) {
         return nullptr;
     }
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(MAX_JPEG, MALLOC_CAP_SPIRAM));
-    size_t n = buf ? fread(buf, 1, MAX_JPEG, f) : 0;
+    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(max, MALLOC_CAP_SPIRAM));
+    size_t n = buf ? fread(buf, 1, max, f) : 0;
     fclose(f);
-    if (n == 0 || n == MAX_JPEG) {
+    if (n == 0 || n == max) {
         heap_caps_free(buf);
         return nullptr;
     }
@@ -59,7 +79,10 @@ uint8_t *load_file(const std::string &path, size_t *len)
     return buf;
 }
 
-uint8_t *fetch(const std::string &thumb, size_t *len)
+// format=jpeg: without it the transcoder answers a PNG cover with a PNG
+// (still labelled image/jpeg). With it, every album and playlist cover
+// tried came back as baseline JPEG, 8 bit, YCbCr 4:4:4.
+uint8_t *fetch(const std::string &thumb, int size, size_t *len)
 {
     if (!plex_configured() || plex_offline()) {
         return nullptr;
@@ -72,9 +95,10 @@ uint8_t *fetch(const std::string &thumb, size_t *len)
             enc += c;
         }
     }
-    char q[96];
-    snprintf(q, sizeof(q), "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&url=",
-             ART_SIZE, ART_SIZE);
+    char q[112];
+    snprintf(q, sizeof(q),
+             "/photo/:/transcode?width=%d&height=%d&minSize=1&upscale=1&format=jpeg&url=", size,
+             size);
     std::string url = std::string(CONFIG_VYKNOLL_PLEX_URL) + q + enc;
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
@@ -85,15 +109,16 @@ uint8_t *fetch(const std::string &thumb, size_t *len)
         return nullptr;
     }
     plex_add_headers(client, url.c_str());
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(MAX_JPEG, MALLOC_CAP_SPIRAM));
+    size_t max = max_jpeg(size);
+    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(max, MALLOC_CAP_SPIRAM));
     size_t n = 0;
     if (buf && esp_http_client_open(client, 0) == ESP_OK) {
         esp_http_client_fetch_headers(client);
         if (esp_http_client_get_status_code(client) == 200) {
             int r;
-            while (n < MAX_JPEG &&
+            while (n < max &&
                    (r = esp_http_client_read(client, reinterpret_cast<char *>(buf + n),
-                                             MAX_JPEG - n)) > 0) {
+                                             max - n)) > 0) {
                 n += (size_t)r;
             }
         } else {
@@ -101,7 +126,7 @@ uint8_t *fetch(const std::string &thumb, size_t *len)
         }
     }
     esp_http_client_cleanup(client);
-    if (n == 0 || n == MAX_JPEG) {
+    if (n == 0 || n == max) {
         heap_caps_free(buf);
         return nullptr;
     }
@@ -113,7 +138,8 @@ struct Decode {
     const uint8_t *in;
     size_t len, pos;
     uint16_t *out;
-    int w, h;
+    int size;   // output is size x size
+    int ox, oy; // top left of the output in the image (centred crop)
 };
 
 UINT jd_in(JDEC *jd, BYTE *buf, UINT n)
@@ -136,8 +162,9 @@ UINT jd_out(JDEC *jd, void *bitmap, JRECT *r)
     const uint8_t *px = static_cast<const uint8_t *>(bitmap); // RGB888
     for (int y = r->top; y <= r->bottom; y++) {
         for (int x = r->left; x <= r->right; x++, px += 3) {
-            if (x < d->w && y < d->h) {
-                d->out[y * d->w + x] =
+            int ox = x - d->ox, oy = y - d->oy;
+            if (ox >= 0 && oy >= 0 && ox < d->size && oy < d->size) {
+                d->out[oy * d->size + ox] =
                     (uint16_t)(((px[0] & 0xF8) << 8) | ((px[1] & 0xFC) << 3) | (px[2] >> 3));
             }
         }
@@ -145,22 +172,24 @@ UINT jd_out(JDEC *jd, void *bitmap, JRECT *r)
     return 1;
 }
 
-// JPEG -> RGB565 (ART_SIZE square, PSRAM). nullptr on failure.
-uint16_t *decode(const uint8_t *jpeg, size_t len)
+// JPEG -> RGB565, size x size in PSRAM (the middle of a non-square image:
+// minSize=1 fills the square, so one side may be longer). nullptr on failure.
+uint16_t *decode(const uint8_t *jpeg, size_t len, int size)
 {
     constexpr size_t WORK = 3100;
-    void *work = malloc(WORK);
+    void *work = heap_caps_malloc(WORK, MALLOC_CAP_SPIRAM);
     JDEC jd;
-    Decode d = {jpeg, len, 0, nullptr, ART_SIZE, ART_SIZE};
+    Decode d = {jpeg, len, 0, nullptr, size, 0, 0};
     uint16_t *out = nullptr;
     JRESULT rc = work ? jd_prepare(&jd, jd_in, work, WORK, &d) : JDR_MEM1;
     if (rc == JDR_OK) {
-        out = static_cast<uint16_t *>(
-            heap_caps_calloc((size_t)ART_SIZE * ART_SIZE, 2, MALLOC_CAP_SPIRAM));
+        d.ox = jd.width > size ? (jd.width - size) / 2 : 0;
+        d.oy = jd.height > size ? (jd.height - size) / 2 : 0;
+        out = static_cast<uint16_t *>(heap_caps_calloc((size_t)size * size, 2, MALLOC_CAP_SPIRAM));
         d.out = out;
         rc = out ? jd_decomp(&jd, jd_out, 0) : JDR_MEM1;
     }
-    free(work);
+    heap_caps_free(work);
     if (rc != JDR_OK) {
         ESP_LOGW(TAG, "JPEG decode failed (%d)", (int)rc);
         heap_caps_free(out);
@@ -177,35 +206,7 @@ void art_task(void *)
         thumb = s_wanted;
         xSemaphoreGive(s_lock);
 
-        uint16_t *pixels = nullptr;
-        if (!thumb.empty()) {
-            std::string path = std::string(ART_DIR) + "/" + file_name(thumb);
-            size_t len = 0;
-            uint8_t *jpeg = storage_mounted() ? load_file(path, &len) : nullptr;
-            if (!jpeg) {
-                jpeg = fetch(thumb, &len);
-                if (jpeg && storage_mounted()) {
-                    mkdir(STORAGE_ROOT "/vyknoll", 0755);
-                    mkdir(ART_DIR, 0755);
-                    std::string tmp = path + ".part";
-                    FILE *f = fopen(tmp.c_str(), "wb");
-                    bool ok = f && fwrite(jpeg, 1, len, f) == len;
-                    if (f) {
-                        fclose(f);
-                    }
-                    if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
-                        ESP_LOGI(TAG, "cached %s (%u bytes)", file_name(thumb).c_str(),
-                                 (unsigned)len);
-                    } else {
-                        unlink(tmp.c_str());
-                    }
-                }
-            }
-            if (jpeg) {
-                pixels = decode(jpeg, len);
-                heap_caps_free(jpeg);
-            }
-        }
+        uint16_t *pixels = thumb.empty() ? nullptr : art_load(thumb.c_str(), ART_SIZE);
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
         bool current = thumb == s_wanted;
@@ -223,6 +224,43 @@ void art_task(void *)
 }
 
 } // namespace
+
+uint16_t *art_load(const char *thumb, int size)
+{
+    std::string path = std::string(ART_DIR) + "/" + file_name(thumb, size);
+    size_t len = 0;
+    uint8_t *jpeg = storage_mounted() ? load_file(path, max_jpeg(size), &len) : nullptr;
+    if (jpeg) {
+        uint16_t *pixels = decode(jpeg, len, size);
+        heap_caps_free(jpeg);
+        if (pixels) {
+            return pixels;
+        }
+        unlink(path.c_str()); // damaged: fetch it again
+    }
+    jpeg = fetch(thumb, size, &len);
+    if (!jpeg) {
+        return nullptr;
+    }
+    uint16_t *pixels = decode(jpeg, len, size);
+    if (pixels && storage_mounted()) { // only a file that decodes is kept
+        mkdir(STORAGE_ROOT "/vyknoll", 0755);
+        mkdir(ART_DIR, 0755);
+        std::string tmp = path + ".part";
+        FILE *f = fopen(tmp.c_str(), "wb");
+        bool ok = f && fwrite(jpeg, 1, len, f) == len;
+        if (f) {
+            fclose(f);
+        }
+        if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
+            ESP_LOGI(TAG, "cached %s (%u bytes)", file_name(thumb, size).c_str(), (unsigned)len);
+        } else {
+            unlink(tmp.c_str());
+        }
+    }
+    heap_caps_free(jpeg);
+    return pixels;
+}
 
 void art_request(const char *thumb)
 {
