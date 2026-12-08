@@ -33,9 +33,27 @@ static const char *TAG = "ap_sender";
 #define RTP_HEADER 12
 #define PACKET_BYTES (RTP_HEADER + PCM_BYTES + 16 + 8)
 
-/* Packets kept for retransmission (about 2 s of audio). */
 #ifndef AP_SENDER_BACKLOG
 #define AP_SENDER_BACKLOG 320 /* packets kept for resends: 2.5 s */
+#endif
+
+/* Packets waiting for room in the Wi-Fi transmit queue (see flush_tx). They
+ * are backlog entries, so the queue is only a count. 128 packets is 1 s of
+ * audio; past that the oldest is dropped (the receiver asks for it again).
+ * It must stay well under the backlog, which is only 256 packets deep where
+ * the 16-bit sequence number wraps. */
+#ifndef AP_SENDER_TXQ
+#define AP_SENDER_TXQ 128
+#endif
+/* Resend requests waiting to go out, by sequence number. */
+#define RTXQ_CAP 128
+
+/* How often queued packets are retried while the transmit queue is full. */
+#define TX_RETRY_US 2000
+
+/* UDP sends go through this, so the host test can fake a full queue. */
+#ifndef AP_SENDTO
+#define AP_SENDTO sendto
 #endif
 
 #define RESP_CAP 8192
@@ -90,8 +108,29 @@ struct ap_sender {
     bool send_only;           /* request_() returns once the request is sent */
     int feedback_unanswered;
 
-    /* Stream statistics, logged every STATS_US while streaming. */
-    uint32_t st_sent, st_send_fail, st_send_retry, st_rtx_req, st_rtx_pkts, st_rtx_miss;
+    /* Transmit queue. The send path never waits for the Wi-Fi driver: a
+     * packet it refuses (ENOMEM and friends: its queue is full) stays queued
+     * and is retried on the next pass of the service loop, which keeps
+     * serving the sockets (and the other members) meanwhile. Audio packets
+     * rtpseq - txq_len .. rtpseq - 1 are in the backlog, not yet sent;
+     * rtxq holds the sequence numbers of resends not yet sent. */
+    uint16_t txq_len;
+    uint16_t rtxq[RTXQ_CAP];
+    uint16_t rtxq_head, rtxq_len;
+    struct sockaddr_in rtx_addr; /* where resend requests come from */
+    int64_t last_service_us;     /* last time the sockets were looked at */
+
+    /* Stream statistics, logged every 10 s while streaming. */
+    uint32_t st_sent;       /* audio packets made */
+    uint32_t st_late;       /* sent after waiting in the transmit queue */
+    uint32_t st_txq_full;   /* sends refused because the Wi-Fi queue was full */
+    uint32_t st_txq_drop;   /* dropped from a full transmit queue */
+    uint32_t st_txq_max;    /* deepest the transmit queue got */
+    uint32_t st_send_fail;  /* other send errors (packet dropped) */
+    uint32_t st_rtx_req, st_rtx_pkts, st_rtx_miss; /* requests, packets asked, too old */
+    uint32_t st_rtx_sent, st_rtx_fail; /* resends sent; lost to overflow or errors */
+    uint32_t st_sync_fail, st_timing_fail;
+    int64_t st_max_stall_us; /* longest time the sockets went unserviced */
     int st_last_errno;
     int64_t next_stats_us;
     int64_t next_sync_us;
@@ -161,28 +200,38 @@ static int udp_bind(uint16_t *port_out)
     return fd;
 }
 
-/* Returns 0, or the errno of the last failed attempt. A full Wi-Fi
- * transmit queue (ENOMEM, EAGAIN, ENOBUFS) is retried for up to about
- * 40 ms: audio goes out 1.5 s ahead of playback, so waiting for room in
- * the queue costs nothing, while a dropped packet costs a resend request
- * (more air time) or a click. On the board a burst of retries showed up as
- * two thirds of packets failing when the retry limit was 4 ms. */
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0
+#endif
+
+/* One attempt, never waits: 0, or the errno. */
+static int udp_send(int fd, const struct sockaddr_in *addr, const void *data, size_t len)
+{
+    if (AP_SENDTO(fd, data, len, MSG_DONTWAIT, (const struct sockaddr *)addr, sizeof(*addr)) >= 0) {
+        return 0;
+    }
+    return errno ? errno : EIO;
+}
+
 static int udp_send_to(int fd, const char *ip, uint16_t port, const void *data, size_t len)
 {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, ip, &addr.sin_addr);
-    for (int attempt = 0;; attempt++) {
-        if (sendto(fd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0) {
-            return attempt ? -attempt : 0; /* negative: sent after retries */
-        }
-        int err = errno;
-        if ((err != ENOMEM && err != EAGAIN && err != ENOBUFS) || attempt >= 40) {
-            return err;
-        }
-        usleep(1000);
-    }
+    return udp_send(fd, &addr, data, len);
+}
+
+/* The Wi-Fi driver's transmit queue is full (lwIP reports ENOMEM): the
+ * packet can go out a little later. Audio is sent 2.5 s ahead of playback,
+ * so it waits in our queue rather than holding up the loop. */
+static bool tx_queue_full(int err)
+{
+    return err == ENOMEM || err == EAGAIN || err == ENOBUFS
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+           || err == EWOULDBLOCK
+#endif
+        ;
 }
 
 /* ---------------------------------------------------------------- RTSP */
@@ -580,7 +629,80 @@ static void handle_timing(ap_sender_t *s)
     put_be32(resp + 20, (uint32_t)now);
     put_be32(resp + 24, (uint32_t)(now >> 32));
     put_be32(resp + 28, (uint32_t)now);
-    sendto(s->timing_fd, resp, sizeof(resp), 0, (struct sockaddr *)&from, flen);
+    /* Not queued: a late reply would carry a stale time. The receiver asks
+     * again. */
+    if (flen == sizeof(from) && udp_send(s->timing_fd, &from, resp, sizeof(resp)) != 0) {
+        s->st_timing_fail++;
+    }
+}
+
+static backlog_entry_t *backlog_get(ap_sender_t *s, uint16_t seq)
+{
+    backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
+    return e->valid && e->seq == seq ? e : NULL;
+}
+
+/* Sends what is queued, oldest first: resends (they are due sooner), then
+ * audio in order. Stops at the first send refused for a full Wi-Fi queue
+ * and leaves the rest for the next pass; a packet that fails for any other
+ * reason is dropped so it cannot block the queue. Returns how many audio
+ * packets went out. */
+static unsigned flush_tx(ap_sender_t *s)
+{
+    if (!s->connected) {
+        return 0;
+    }
+    while (s->rtxq_len) {
+        uint16_t seq = s->rtxq[s->rtxq_head];
+        backlog_entry_t *e = backlog_get(s, seq);
+        int err = 0;
+        if (e) {
+            uint8_t pkt[4 + PACKET_BYTES];
+            pkt[0] = 0x80;
+            pkt[1] = 0xD6;
+            memcpy(pkt + 2, e->data + 2, 2);
+            memcpy(pkt + 4, e->data, e->len);
+            err = udp_send(s->control_fd, &s->rtx_addr, pkt, 4 + (size_t)e->len);
+            if (tx_queue_full(err)) {
+                s->st_txq_full++;
+                return 0;
+            }
+        }
+        if (!e || err) {
+            s->st_rtx_fail++; /* overwritten while queued, or a hard error */
+            if (err) {
+                s->st_last_errno = err;
+            }
+        } else {
+            s->st_rtx_sent++;
+        }
+        s->rtxq_head = (uint16_t)((s->rtxq_head + 1) % RTXQ_CAP);
+        s->rtxq_len--;
+    }
+    if (!s->txq_len) {
+        return 0;
+    }
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(s->remote_data_port);
+    inet_pton(AF_INET, s->remote_ip, &addr.sin_addr);
+    unsigned sent = 0;
+    while (s->txq_len) {
+        backlog_entry_t *e = backlog_get(s, (uint16_t)(s->rtpseq - s->txq_len));
+        int err = e ? udp_send(s->data_fd, &addr, e->data, e->len) : EINVAL;
+        if (tx_queue_full(err)) {
+            s->st_txq_full++;
+            break;
+        }
+        s->txq_len--;
+        if (err) {
+            s->st_send_fail++;
+            s->st_last_errno = err;
+        } else {
+            sent++;
+        }
+    }
+    return sent;
 }
 
 static void handle_control(ap_sender_t *s)
@@ -589,18 +711,19 @@ static void handle_control(ap_sender_t *s)
     struct sockaddr_in from;
     socklen_t flen = sizeof(from);
     ssize_t n = recvfrom(s->control_fd, req, sizeof(req), 0, (struct sockaddr *)&from, &flen);
-    if (n < 8 || (req[1] & 0x7F) != 0x55) {
+    if (n < 8 || (req[1] & 0x7F) != 0x55 || flen != sizeof(from)) {
         return;
     }
     uint16_t lost = get_be16(req + 4);
     uint16_t count = get_be16(req + 6);
     AP_LOGD(TAG, "retransmit request: %u (+%u)", lost, count);
     s->st_rtx_req++;
+    s->rtx_addr = from;
     for (uint16_t i = 0; i < count && i < 64; i++) {
         uint16_t seq = (uint16_t)(lost + i);
-        backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
-        if (!e->valid || e->seq != seq) {
+        if (!backlog_get(s, seq)) {
             if (s->st_rtx_miss == 0) {
+                backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
                 AP_LOGI(TAG, "%s: resend of %u (+%u) not kept: slot has %u (valid %d), now at %u",
                         s->remote_ip, lost, count, e->seq, e->valid, s->rtpseq);
             }
@@ -608,13 +731,23 @@ static void handle_control(ap_sender_t *s)
             continue;
         }
         s->st_rtx_pkts++;
-        uint8_t pkt[4 + PACKET_BYTES];
-        pkt[0] = 0x80;
-        pkt[1] = 0xD6;
-        memcpy(pkt + 2, e->data + 2, 2);
-        memcpy(pkt + 4, e->data, e->len);
-        sendto(s->control_fd, pkt, 4 + e->len, 0, (struct sockaddr *)&from, flen);
+        bool queued = false;
+        for (uint16_t k = 0; k < s->rtxq_len && !queued; k++) {
+            queued = s->rtxq[(s->rtxq_head + k) % RTXQ_CAP] == seq;
+        }
+        /* Still in the audio queue: it goes out with that, in order. */
+        if (queued || (uint16_t)(s->rtpseq - seq) <= s->txq_len) {
+            continue;
+        }
+        if (s->rtxq_len == RTXQ_CAP) { /* full: the oldest goes */
+            s->rtxq_head = (uint16_t)((s->rtxq_head + 1) % RTXQ_CAP);
+            s->rtxq_len--;
+            s->st_rtx_fail++;
+        }
+        s->rtxq[(s->rtxq_head + s->rtxq_len) % RTXQ_CAP] = seq;
+        s->rtxq_len++;
     }
+    s->st_late += flush_tx(s);
 }
 
 static void handle_events(ap_sender_t *s)
@@ -673,9 +806,11 @@ static void service_aux(ap_sender_t *s, int timeout_ms)
     if (s->events.fd >= 0 && FD_ISSET(s->events.fd, &rfds)) {
         handle_events(s);
     }
+    s->st_late += flush_tx(s);
 }
 
-static void send_sync(ap_sender_t *s)
+/* 0, or the errno (the caller tries again soon). */
+static int send_sync(ap_sender_t *s)
 {
     uint8_t pkt[20];
     uint64_t ntp = ts2ntp(s->head_ts, AP_SENDER_SAMPLE_RATE);
@@ -687,8 +822,13 @@ static void send_sync(ap_sender_t *s)
     put_be32(pkt + 8, (uint32_t)(ntp >> 32));
     put_be32(pkt + 12, (uint32_t)ntp);
     put_be32(pkt + 16, now);
-    s->first_sync = false;
-    udp_send_to(s->control_fd, s->remote_ip, s->remote_control_port, pkt, sizeof(pkt));
+    int err = udp_send_to(s->control_fd, s->remote_ip, s->remote_control_port, pkt, sizeof(pkt));
+    if (err == 0) {
+        s->first_sync = false;
+    } else {
+        s->st_sync_fail++;
+    }
+    return err;
 }
 
 /* Periodic work for one member: sync packets and the /feedback keep-alive.
@@ -697,21 +837,35 @@ static int periodic(ap_sender_t *s, int64_t now)
 {
     if (s->st_sent && now >= s->next_stats_us) {
         if (s->next_stats_us) {
+            /* late: sent after waiting for room in the Wi-Fi queue; full:
+             * sends it refused; drop: lost from our full queue (the receiver
+             * asks again); stall: longest time the sockets were not read. */
             AP_LOGI(TAG,
-                    "%s: %u packets, %u send failures (errno %d), %u sent after retry, "
-                    "%u resend requests for %u packets (%u too old)",
-                    s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_send_fail,
-                    s->st_last_errno, (unsigned)s->st_send_retry, (unsigned)s->st_rtx_req,
-                    (unsigned)(s->st_rtx_pkts + s->st_rtx_miss), (unsigned)s->st_rtx_miss);
-            s->st_sent = s->st_send_fail = s->st_send_retry = 0;
+                    "%s: %u packets, %u late, %u full, queue max %u, %u dropped, "
+                    "%u failed (errno %d); resends: %u requests, %u packets, %u sent, "
+                    "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms",
+                    s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_late,
+                    (unsigned)s->st_txq_full, (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
+                    (unsigned)s->st_send_fail, s->st_last_errno, (unsigned)s->st_rtx_req,
+                    (unsigned)(s->st_rtx_pkts + s->st_rtx_miss), (unsigned)s->st_rtx_sent,
+                    (unsigned)s->st_rtx_fail, (unsigned)s->st_rtx_miss,
+                    (unsigned)s->st_sync_fail, (unsigned)s->st_timing_fail,
+                    (unsigned)(s->st_max_stall_us / 1000));
+            s->st_sent = s->st_late = s->st_txq_full = s->st_txq_drop = 0;
+            s->st_txq_max = s->txq_len;
+            s->st_send_fail = 0;
             s->st_rtx_req = s->st_rtx_pkts = s->st_rtx_miss = 0;
+            s->st_rtx_sent = s->st_rtx_fail = 0;
+            s->st_sync_fail = s->st_timing_fail = 0;
+            s->st_max_stall_us = 0;
             s->st_last_errno = 0;
         }
         s->next_stats_us = now + 10000000;
     }
     if (s->remote_control_port && now >= s->next_sync_us) {
-        send_sync(s);
-        s->next_sync_us = now + 1000000;
+        /* A sync refused by a full queue is tried again shortly (with the
+         * time it is then sent at). */
+        s->next_sync_us = now + (send_sync(s) == 0 ? 1000000 : 20000);
     }
     if (now >= s->next_feedback_us) {
         s->next_feedback_us = now + 2000000;
@@ -764,14 +918,23 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
             if (!s || !s->connected) {
                 continue;
             }
+            if (s->last_service_us && now - s->last_service_us > s->st_max_stall_us) {
+                s->st_max_stall_us = now - s->last_service_us;
+            }
             if (periodic(s, now) != 0) {
                 drop_member(s);
                 continue;
             }
+            s->st_late += flush_tx(s);
             now = ap_now_us();
             int64_t until_sync = s->next_sync_us - now;
             if (s->remote_control_port && until_sync < wait) {
                 wait = until_sync < 0 ? 0 : until_sync;
+            }
+            /* Packets waiting for the Wi-Fi queue: look again soon. Not 0:
+             * that would spin a core the decoder needs. */
+            if ((s->txq_len || s->rtxq_len) && wait > TX_RETRY_US) {
+                wait = TX_RETRY_US;
             }
             int fds[4] = {s->timing_fd, s->control_fd, s->events.fd, s->rtsp.fd};
             for (int k = 0; k < 4; k++) {
@@ -790,6 +953,12 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
         int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (rc < 0 && errno != EINTR) {
             return 0;
+        }
+        int64_t served = ap_now_us();
+        for (size_t i = 0; i < n; i++) {
+            if (ss[i] && ss[i]->connected) {
+                ss[i]->last_service_us = served;
+            }
         }
         for (size_t i = 0; rc > 0 && i < n; i++) {
             ap_sender_t *s = ss[i];
@@ -860,15 +1029,8 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
     memcpy(pkt + RTP_HEADER + PCM_BYTES + 16, nonce + 4, 8);
     s->audio_counter++;
 
-    int rc = udp_send_to(s->data_fd, s->remote_ip, s->remote_data_port, pkt, sizeof(pkt));
-    s->st_sent++;
-    if (rc > 0) {
-        s->st_send_fail++;
-        s->st_last_errno = rc;
-    } else if (rc < 0) {
-        s->st_send_retry++;
-    }
-
+    /* Into the backlog, then out through the transmit queue: the stream
+     * clock moves on whether or not the Wi-Fi driver took the packet yet. */
     backlog_entry_t *e = &s->backlog[s->rtpseq % AP_SENDER_BACKLOG];
     e->seq = s->rtpseq;
     e->valid = true;
@@ -879,6 +1041,19 @@ static int send_packet(ap_sender_t *s, const int16_t *frames)
     s->rtpseq++;
     s->head_ts += AP_SENDER_FRAMES_PER_PACKET;
     s->frames_sent += AP_SENDER_FRAMES_PER_PACKET;
+    s->st_sent++;
+
+    bool was_empty = s->txq_len == 0;
+    if (++s->txq_len > AP_SENDER_TXQ) {
+        s->txq_len = AP_SENDER_TXQ; /* the oldest is dropped */
+        s->st_txq_drop++;
+    }
+    unsigned out = flush_tx(s);
+    /* Counted late unless it went straight out. */
+    s->st_late += out - (was_empty && out ? 1 : 0);
+    if (s->txq_len > s->st_txq_max) {
+        s->st_txq_max = s->txq_len;
+    }
     return 0;
 }
 
@@ -918,7 +1093,9 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
      * receiver's buffer, sending fast catches up without a gap. Beyond it,
      * those packets would arrive too late and be dropped, which loses audio
      * instead of pausing it: skip the RTP clock ahead so playback resumes
-     * where it stopped, after a gap. */
+     * where it stopped, after a gap. A full Wi-Fi queue does not count:
+     * sends never wait for it (packets queue, see flush_tx), so only the
+     * caller can fall behind. */
     int64_t behind = ap_now_us() - due;
     const int64_t max_behind = (int64_t)LATENCY_FRAMES * 1000000 / AP_SENDER_SAMPLE_RATE - 300000;
     if (behind > max_behind) {
@@ -1039,11 +1216,8 @@ fail:
  * stream plays at NTP time start_ts on every receiver given the same one.
  * The next packet sent carries sample `at` (0 for a fresh stream; a group's
  * current position for a receiver joining it), which the FLUSH announces. */
-static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
+static void reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at)
 {
-    if (!s->connected) {
-        return -1;
-    }
     uint16_t seq;
     ap_random(&seq, sizeof(seq));
     s->rtpseq = seq;
@@ -1055,9 +1229,20 @@ static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
     s->stream_start_us = 0;
     s->pending_frames = 0;
     s->next_sync_us = 0;
+    s->txq_len = 0; /* audio not sent yet belongs to the old stream */
+    s->rtxq_len = 0;
+    s->last_service_us = 0;
     for (int i = 0; i < AP_SENDER_BACKLOG; i++) {
         s->backlog[i].valid = false;
     }
+}
+
+static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
+{
+    if (!s->connected) {
+        return -1;
+    }
+    reset_stream(s, start_ts, at);
     char hdr[128];
     snprintf(hdr, sizeof(hdr), "Range: npt=0-\r\nSession: 0\r\nRTP-Info: seq=%u;rtptime=%u\r\n",
              s->rtpseq, (unsigned)rtptime(s));
@@ -1284,5 +1469,7 @@ void ap_sender_disconnect(ap_sender_t *s)
     if (s->data_fd >= 0) close(s->data_fd);
     s->timing_fd = s->control_fd = s->data_fd = -1;
     s->remote_control_port = 0;
+    s->txq_len = 0;
+    s->rtxq_len = 0;
     memset(s->srp_key, 0, sizeof(s->srp_key));
 }
