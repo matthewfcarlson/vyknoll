@@ -163,6 +163,29 @@ No open-source sender has been found that does it.
   - Before sending to a speaker, decode a few frames locally (ffmpeg's ALAC decoder, or `afconvert` on a Mac with a matching magic cookie). Then a failed speaker test points at the HomePod, not at our bitstream.
   - It is 4 bytes *larger* than PCM, so it saves nothing. It answers "does the HomePod take ct=2 from us?" with about 40 lines of code and no CPU cost.
 
+### Probe result (2026-12-08)
+
+- **Implemented** as `ap_sender_config_t.alac` / `ap_send --alac`. It is off by default.
+  - The stereo escape layout is confirmed against Apple's source: `ALACEncoder.cpp` `EncodeStereoEscape` writes 12 zero bits, `(partialFrame << 3) | 1`, then L and R as 16 bits each. Our frame is 1412 bytes.
+  - ffmpeg and `afconvert` (CoreAudio's decoder) decode our frames bit-exact. The CAF wrapper had a cookie with frameLength 352.
+- **OfficePod accepts it.** The test was `ap_send --alac` at volume 0 for 25 s with an MP3, followed by a PCM baseline with the same settings.
+  - The session set up with ct 2 / 0x40000 and streamed to the end. There were no errors, 0 resend requests and all keep-alives answered, the same as PCM.
+  - **Not verified by ear.** The volume was 0. The HomePod sends no error for frames it cannot decode, so this shows that it takes ct=2 from us, not that it plays the audio. One listen at low volume would settle it.
+- **Encoder cost**, measured on the Mac (Apple Silicon, `-O2`) with 352-frame stereo packets of a loud pop master (-10 dB RMS, 219 s, a poor case for lossless). The S3 figures scale the Mac times by the light encoder's measured S3/Mac ratio (495 µs / 6.1 µs, about 81x). They are an estimate, not a measurement.
+
+  | Encoder | Mac µs/packet | Bytes/packet (PCM 1408) | S3 estimate per packet | Memory |
+  |---|---|---|---|---|
+  | Apple `ALACEncoder`, full search | 28.6 | 943 (67%), max 1299 | ~2.3 ms (29% of a core) | ~17 KB (8.3 KB object + buffers for 352 frames) |
+  | Apple `ALACEncoder`, fast mode | 17.4 | 973 (69%) | ~1.4 ms (18%) | same |
+  | Light order-4, L and R as two mono encodes | 12.3 | 957 (68%) | ~1.0 ms (12%), from 2 x 495 µs measured | under 100 bytes of state |
+
+  - Apple's output was checked with ffmpeg: it decodes bit-exact.
+  - The light encoder compresses as well as Apple's full search on this track, at less than half the CPU. Shipping it as two SCE elements in one frame relies on the receiver's decoder taking SCE+SCE for two channels. Apple's decoder does, but a HomePod is unverified. A CPE variant avoids the question.
+  - Integration work: encode once per group (today `send_packet` builds the payload per member), then encrypt per member. Variable payload lengths already work, and backlog entries carry their length.
+    - Apple's encoder is about 2,500 lines of C/C++ (Apache 2.0) and needs a C++ component. It is 1-2 days including host tests.
+    - The light encoder is about 240 lines and needs a stereo/CPE variant. It is 2-3 days.
+  - With FLAC decode at about 0.9 ms per packet, decode plus encode is about 2-3 ms per 8 ms packet on core 1.
+
 ## 4. Recommendation
 
 ### Cheapest change with real benefit: measure the lead, then size it

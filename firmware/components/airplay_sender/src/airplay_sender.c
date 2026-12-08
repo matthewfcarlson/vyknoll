@@ -1019,7 +1019,8 @@ static void periodic(ap_sender_t *s, int64_t now)
                     "%s: %u packets, %u late, %u full, queue max %u, %u dropped, "
                     "%u failed (errno %d); resends: %u requests, %u packets, %u sent, "
                     "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms; "
-                    "timing requests %u; keep-alives %u sent, %u answered, longest wait %u ms",
+                    "timing requests %u; keep-alives %u sent, %u answered, "
+                    "longest without an answer %u ms",
                     s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_late,
                     (unsigned)s->st_txq_full, (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
                     (unsigned)s->st_send_fail, s->st_last_errno, (unsigned)s->st_rtx_req,
