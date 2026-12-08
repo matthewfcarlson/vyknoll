@@ -64,6 +64,7 @@ std::vector<Entry *> s_entries; // tracks in use; idle ones are pruned
 std::deque<Entry *> s_queue;    // download order
 Entry *s_downloading;
 volatile bool s_preempt;
+constexpr int HEAD_TRACKS = 2; // while playing, the next tracks get a head start early
 volatile bool s_streaming;
 TaskHandle_t s_task;
 bool s_ready;
@@ -209,8 +210,36 @@ void publish(Entry *e, int64_t have)
     e->have = have;
 }
 
+// Under s_lock. Faster skips: while audio streams and the playing track
+// (the front of the queue) is LEAD_BYTES ahead of its reader, the next
+// HEAD_TRACKS tracks get their first START_BYTES before the rest of the
+// current one, so skipping to them starts at once. Only resumable
+// downloads (not transcodes): a head is continued later with a Range.
+Entry *head_job()
+{
+    if (!s_streaming || s_queue.empty()) {
+        return nullptr;
+    }
+    Entry *front = s_queue.front();
+    bool ahead = front->complete ||
+                 (front->reader_pos >= 0 && front->have - front->reader_pos >= LEAD_BYTES);
+    if (!ahead) {
+        return nullptr;
+    }
+    for (size_t i = 1; i < s_queue.size() && i <= HEAD_TRACKS; i++) {
+        Entry *e = s_queue[i];
+        if (!e->prefill && !e->complete && !is_transcode(e->url) && e->have < START_BYTES &&
+            e->fails < MAX_FAILS) {
+            return e;
+        }
+    }
+    return nullptr;
+}
+
 // Downloads (or resumes) one track. True when it is complete on the card.
-bool fetch(Entry *e, uint8_t *wbuf)
+// limit > 0: stop (without counting a failure) once that many bytes are on
+// the card. *yielded: stopped early so head_job() can run.
+bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
 {
     bool transcode = is_transcode(e->url);
     int64_t from = 0;
@@ -310,6 +339,10 @@ bool fetch(Entry *e, uint8_t *wbuf)
         if (eof) {
             break;
         }
+        if (limit > 0 && have >= limit) {
+            ok = false; // a head start: the rest comes later
+            break;
+        }
         // Slow down while audio is streaming, unless the player is close
         // behind this download.
         if (s_streaming) {
@@ -321,6 +354,18 @@ bool fetch(Entry *e, uint8_t *wbuf)
                 waited_for = e->waiting > 0;
             }
             bool needed = waited_for || (reader >= 0 && have - reader < LEAD_BYTES);
+            if (!needed && limit == 0 && yielded && !transcode) {
+                bool heads;
+                {
+                    Lock lock;
+                    heads = head_job() != nullptr;
+                }
+                if (heads) {
+                    *yielded = true;
+                    ok = false;
+                    break;
+                }
+            }
             if (!needed) {
                 int64_t due = t0 + (have + (int64_t)fill - t0_bytes) * 1000000 / SLOW_BPS;
                 int64_t wait = due - esp_timer_get_time();
@@ -436,8 +481,24 @@ void download_task(void *)
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
             continue;
         }
-        if (!fetch(e, wbuf)) {
-            if (s_preempt) {
+        Entry *head;
+        {
+            Lock lock;
+            head = head_job();
+            if (head) {
+                s_downloading = head;
+            }
+        }
+        if (head) {
+            ESP_LOGI(TAG, "%s: head start for a quick skip", head->key.c_str());
+            fetch(head, wbuf, START_BYTES);
+            Lock lock;
+            s_downloading = nullptr;
+            continue;
+        }
+        bool yielded = false;
+        if (!fetch(e, wbuf, 0, &yielded)) {
+            if (s_preempt || yielded) {
                 continue;
             }
             Lock lock;

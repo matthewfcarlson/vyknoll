@@ -811,6 +811,11 @@ void handle(const Command &c)
                 target = 0;
             }
             ap_group_flush(s_group, s_member_count);
+            // Downloads follow from the new track (and the next ones get
+            // their head start early, see cache.cpp head_job).
+            if (target < (int)s_tracks.size()) {
+                cache_want(s_tracks, target);
+            }
             if (!open_track(target)) {
                 finish_playlist();
             }
