@@ -36,13 +36,15 @@ constexpr int64_t START_BYTES = 1024 * 1024;      // about 10 s of FLAC, 30 s of
 constexpr int64_t SYNC_BYTES = 256 * 1024;        // fsync and publish this often
 constexpr int64_t LEAD_BYTES = 3 * 1024 * 1024;   // ahead of the reader: no hurry
 constexpr int64_t SLOW_BPS = 150 * 1024;          // while streaming (FLAC plays at ~110 KB/s)
-constexpr uint64_t RESERVE_BYTES = 512ULL << 20;  // keep this much of the card free
+uint64_t RESERVE_BYTES = 512ULL << 20;            // keep this much of the card free
 constexpr size_t WRITE_CHUNK = 16 * 1024;         // DMA-capable, internal RAM
 constexpr size_t READ_CHUNK = 8 * 1024;
 constexpr size_t RING_BYTES = 256 * 1024;         // PSRAM, per open track
 constexpr int MAX_FAILS = 3;
-constexpr int HIGH_WATER_PCT = 90; // idle eviction starts above this much of the card in use
-constexpr int LOW_WATER_PCT = 80;  // and stops here; prefill also stops here
+// Not constexpr: the console can lower them to test eviction (cache water).
+int HIGH_WATER_PCT = 90; // idle eviction starts above this much of the card in use
+int LOW_WATER_PCT = 80;  // and stops here; prefill also stops here
+volatile bool s_housekeep_now;
 
 struct Entry {
     std::string url;
@@ -389,11 +391,17 @@ void housekeeping()
 {
     static int64_t last;
     int64_t now = esp_timer_get_time();
-    if (last && now - last < 10 * 60 * 1000000LL) {
+    if (last && now - last < 10 * 60 * 1000000LL && !s_housekeep_now) {
         return;
     }
+    s_housekeep_now = false;
     last = now;
     uint64_t total, free_bytes;
+    if (card_space(&total, &free_bytes)) {
+        ESP_LOGI(TAG, "housekeeping: %llu of %llu MB in use (evict above %d%%, down to %d%%)",
+                 (unsigned long long)((total - free_bytes) >> 20),
+                 (unsigned long long)(total >> 20), HIGH_WATER_PCT, LOW_WATER_PCT);
+    }
     if (card_space(&total, &free_bytes) && free_bytes < total / 100 * (100 - HIGH_WATER_PCT)) {
         ESP_LOGI(TAG, "card over %d%% full: evicting down to %d%%", HIGH_WATER_PCT, LOW_WATER_PCT);
         evict_until_free(total / 100 * (100 - LOW_WATER_PCT));
@@ -626,6 +634,31 @@ void kick()
 }
 
 } // namespace
+
+void cache_set_water(int high_pct, int low_pct, int reserve_mb)
+{
+    HIGH_WATER_PCT = high_pct;
+    LOW_WATER_PCT = low_pct;
+    RESERVE_BYTES = (uint64_t)reserve_mb << 20;
+}
+
+void cache_housekeep_now()
+{
+    s_housekeep_now = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void cache_print_water(void (*print)(const char *fmt, ...))
+{
+    uint64_t total, free_bytes;
+    card_space(&total, &free_bytes);
+    print("evict above %d%%, down to %d%%; keep %llu MB free; in use %llu of %llu MB (%d%%)\n",
+          HIGH_WATER_PCT, LOW_WATER_PCT, (unsigned long long)(RESERVE_BYTES >> 20),
+          (unsigned long long)((total - free_bytes) >> 20), (unsigned long long)(total >> 20),
+          total ? (int)((total - free_bytes) * 100 / total) : 0);
+}
 
 void cache_take_read_stats(int *ring_min_kb, int *wait_max_ms)
 {

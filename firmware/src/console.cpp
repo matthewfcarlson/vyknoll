@@ -115,7 +115,7 @@ static void run(int argc, char **argv)
     if (strcmp(c, "help") == 0) {
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
-               "cache:    cache (tracks on the SD card) | prefill [now] (state; now: start a pass)\n"
+               "cache:    cache [water H L reserveMB | evict] (tracks; eviction test) | prefill [now] (state; now: start a pass)\n"
                "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
@@ -283,6 +283,14 @@ static void run(int argc, char **argv)
                 }
             }
         }
+    } else if (strcmp(c, "cache") == 0 && argc >= 2 && strcmp(argv[1], "water") == 0) {
+        if (argc >= 5) {
+            cache_set_water(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+        }
+        cache_print_water(printf);
+    } else if (strcmp(c, "cache") == 0 && argc >= 2 && strcmp(argv[1], "evict") == 0) {
+        cache_housekeep_now();
+        printf("idle eviction runs at the next idle moment\n");
     } else if (strcmp(c, "cache") == 0) {
         cache_print(printf);
     } else if (strcmp(c, "albumsui") == 0) {

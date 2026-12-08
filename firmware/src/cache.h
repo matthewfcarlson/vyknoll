@@ -54,6 +54,13 @@ bool cache_room_for_prefill();
 // last call. Resets both.
 void cache_take_read_stats(int *ring_min_kb, int *wait_max_ms);
 
+// Test hooks (console "cache water"): eviction thresholds (percent of the
+// card in use) and the space kept free before a download; and running the
+// idle eviction now instead of within 10 minutes.
+void cache_set_water(int high_pct, int low_pct, int reserve_mb);
+void cache_housekeep_now();
+void cache_print_water(void (*print)(const char *fmt, ...));
+
 // Cache key for url (also the file name).
 std::string cache_key(const char *url);
 

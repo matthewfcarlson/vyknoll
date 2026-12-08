@@ -20,6 +20,8 @@
 #include "settings.h"
 
 extern "C" {
+// Montserrat with Latin-1 and Latin Extended-A (fonts/, see the header there).
+extern const lv_font_t vk_font_14, vk_font_20, vk_font_28;
 extern const lv_image_dsc_t icon_homepod, icon_homepod_mini, icon_hub, icon_apple_tv, icon_tv,
     icon_computer, icon_speaker;
 }
@@ -56,6 +58,53 @@ lv_obj_t *s_room_list;
 
 int s_last_volume = -1;
 
+// Text as the label's font can draw it: characters the font has no glyph
+// for (CJK, emoji, combining accents of decomposed text) are left out rather
+// than drawn as boxes, and the spaces around them collapse.
+std::string drawable(const char *text, const lv_font_t *font)
+{
+    std::string out;
+    const auto *p = reinterpret_cast<const unsigned char *>(text ? text : "");
+    while (*p) {
+        uint32_t cp;
+        int len;
+        if (p[0] < 0x80) {
+            cp = p[0], len = 1;
+        } else if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            cp = (p[0] & 0x1Fu) << 6 | (p[1] & 0x3Fu), len = 2;
+        } else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = (p[0] & 0x0Fu) << 12 | (p[1] & 0x3Fu) << 6 | (p[2] & 0x3Fu), len = 3;
+        } else if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+                   (p[3] & 0xC0) == 0x80) {
+            cp = (p[0] & 0x07u) << 18 | (p[1] & 0x3Fu) << 12 | (p[2] & 0x3Fu) << 6 |
+                 (p[3] & 0x3Fu);
+            len = 4;
+        } else {
+            p++; // invalid byte
+            continue;
+        }
+        lv_font_glyph_dsc_t g;
+        bool keep = cp == ' ' || (cp >= 0x20 && lv_font_get_glyph_dsc(font, &g, cp, 0) &&
+                                  g.resolved_font == font);
+        if (keep && !(cp == ' ' && (out.empty() || out.back() == ' '))) {
+            out.append(reinterpret_cast<const char *>(p), len);
+        }
+        p += len;
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+void set_text(lv_obj_t *label, const char *text)
+{
+    std::string t = drawable(text, lv_obj_get_style_text_font(label, LV_PART_MAIN));
+    if (strcmp(lv_label_get_text(label), t.c_str()) != 0) {
+        lv_label_set_text(label, t.c_str());
+    }
+}
+
 lv_obj_t *make_button(lv_obj_t *parent, const char *symbol, int size, lv_event_cb_t cb)
 {
     lv_obj_t *b = lv_button_create(parent);
@@ -66,7 +115,7 @@ lv_obj_t *make_button(lv_obj_t *parent, const char *symbol, int size, lv_event_c
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, symbol);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(l, &vk_font_28, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(TEXT), 0);
     lv_obj_center(l);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
@@ -78,6 +127,7 @@ void style_screen(lv_obj_t *scr)
     lv_obj_set_style_bg_color(scr, lv_color_hex(BG), 0);
     lv_obj_set_style_text_color(scr, lv_color_hex(TEXT), 0);
     lv_obj_set_style_pad_all(scr, 24, 0);
+    lv_obj_set_style_text_font(scr, &vk_font_14, 0);
 }
 
 // ---------------------------------------------------------------- room picker
@@ -118,10 +168,11 @@ void update_room_label()
     if (rooms.empty()) {
         lv_label_set_text(s_room_btn_label, LV_SYMBOL_AUDIO "  Choose rooms");
     } else if (rooms.size() == 1) {
-        lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s", rooms[0].c_str());
+        set_text(s_room_btn_label, (LV_SYMBOL_AUDIO "  " + rooms[0]).c_str());
     } else {
-        lv_label_set_text_fmt(s_room_btn_label, LV_SYMBOL_AUDIO "  %s + %u", rooms[0].c_str(),
-                              (unsigned)(rooms.size() - 1));
+        set_text(s_room_btn_label, (LV_SYMBOL_AUDIO "  " + rooms[0] + " + " +
+                                    std::to_string(rooms.size() - 1))
+                                       .c_str());
     }
 }
 
@@ -176,12 +227,12 @@ void add_tile(lv_obj_t *grid, const Receiver &rx, bool on)
     lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
 
     lv_obj_t *name = lv_label_create(tile);
-    lv_label_set_text(name, rx.name);
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(name, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(name, &vk_font_20, 0);
+    set_text(name, rx.name);
     // One line, cut with "..." (LONG_DOT needs a fixed height).
-    lv_obj_set_size(name, TILE_W - 16, lv_font_get_line_height(&lv_font_montserrat_20));
+    lv_obj_set_size(name, TILE_W - 16, lv_font_get_line_height(&vk_font_20));
 
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CHECKABLE);
@@ -253,7 +304,7 @@ void build_rooms()
     lv_obj_remove_flag(s_rooms, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *title = lv_label_create(s_rooms);
     lv_label_set_text(title, "Rooms");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(title, &vk_font_28, 0);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 8);
 
     lv_obj_t *back = lv_button_create(s_rooms);
@@ -320,17 +371,17 @@ void fill_albums()
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
 
         lv_obj_t *title = lv_label_create(row);
-        lv_label_set_text(title, a.title.c_str());
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(title, 416, lv_font_get_line_height(&lv_font_montserrat_20));
-        lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+        lv_obj_set_size(title, 416, lv_font_get_line_height(&vk_font_20));
+        lv_obj_set_style_text_font(title, &vk_font_20, 0);
+        set_text(title, a.title.c_str());
         lv_obj_set_style_text_color(title, lv_color_hex(TEXT), 0);
         lv_obj_set_pos(title, 16, 12);
         lv_obj_t *artist = lv_label_create(row);
-        lv_label_set_text(artist, a.artist.c_str());
         lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(artist, 416, lv_font_get_line_height(&lv_font_montserrat_14));
-        lv_obj_set_style_text_font(artist, &lv_font_montserrat_14, 0);
+        lv_obj_set_size(artist, 416, lv_font_get_line_height(&vk_font_14));
+        lv_obj_set_style_text_font(artist, &vk_font_14, 0);
+        set_text(artist, a.artist.c_str());
         lv_obj_set_style_text_color(artist, lv_color_hex(MUTED), 0);
         lv_obj_set_pos(artist, 16, 42);
 
@@ -374,7 +425,7 @@ void build_albums()
     lv_obj_remove_flag(s_albums, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *title = lv_label_create(s_albums);
     lv_label_set_text(title, "Albums");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(title, &vk_font_28, 0);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 8);
 
     lv_obj_t *back = lv_button_create(s_albums);
@@ -417,7 +468,7 @@ void build_main()
     lv_obj_set_style_radius(room, 28, 0);
     lv_obj_set_style_shadow_width(room, 0, 0);
     s_room_btn_label = lv_label_create(room);
-    lv_obj_set_style_text_font(s_room_btn_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(s_room_btn_label, &vk_font_20, 0);
     lv_obj_center(s_room_btn_label);
     update_room_label();
     lv_obj_add_event_cb(room, open_rooms, LV_EVENT_CLICKED, nullptr);
@@ -435,7 +486,7 @@ void build_main()
     lv_obj_remove_flag(s_art_box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *note = lv_label_create(s_art_box);
     lv_label_set_text(note, LV_SYMBOL_AUDIO);
-    lv_obj_set_style_text_font(note, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(note, &vk_font_28, 0);
     lv_obj_set_style_text_color(note, lv_color_hex(MUTED), 0);
     lv_obj_center(note);
     s_art = lv_image_create(s_art_box);
@@ -489,7 +540,7 @@ void build_main()
     lv_obj_set_style_shadow_width(s_browse, 0, 0);
     lv_obj_t *bl = lv_label_create(s_browse);
     lv_label_set_text(bl, LV_SYMBOL_LIST "  Browse albums");
-    lv_obj_set_style_text_font(bl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(bl, &vk_font_20, 0);
     lv_obj_center(bl);
     lv_obj_add_event_cb(s_browse, open_albums, LV_EVENT_CLICKED, nullptr);
 
@@ -535,16 +586,16 @@ void apply_layout(bool playing)
     s_layout = playing;
     if (playing) {
         constexpr int X = ART_SIZE + 16, W = 432 - ART_SIZE - 16;
-        label_style(s_title, &lv_font_montserrat_28, X, 72, W, 3, LV_TEXT_ALIGN_LEFT);
-        label_style(s_artist, &lv_font_montserrat_20, X, 182, W, 1, LV_TEXT_ALIGN_LEFT);
-        label_style(s_album, &lv_font_montserrat_14, X, 210, W, 2, LV_TEXT_ALIGN_LEFT);
-        label_style(s_subtitle, &lv_font_montserrat_14, X, 250, W, 1, LV_TEXT_ALIGN_LEFT);
+        label_style(s_title, &vk_font_28, X, 72, W, 3, LV_TEXT_ALIGN_LEFT);
+        label_style(s_artist, &vk_font_20, X, 182, W, 1, LV_TEXT_ALIGN_LEFT);
+        label_style(s_album, &vk_font_14, X, 210, W, 2, LV_TEXT_ALIGN_LEFT);
+        label_style(s_subtitle, &vk_font_14, X, 250, W, 1, LV_TEXT_ALIGN_LEFT);
         lv_obj_remove_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
     } else {
-        label_style(s_title, &lv_font_montserrat_28, 0, 96, 432, 1, LV_TEXT_ALIGN_CENTER);
+        label_style(s_title, &vk_font_28, 0, 96, 432, 1, LV_TEXT_ALIGN_CENTER);
         lv_obj_add_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
@@ -563,9 +614,9 @@ void refresh(lv_timer_t *)
     apply_layout(active);
     art_request(active ? st.art : "");
     if (active) {
-        lv_label_set_text(s_title, st.track);
-        lv_label_set_text(s_artist, st.artist);
-        lv_label_set_text(s_album, st.album);
+        set_text(s_title, st.track);
+        set_text(s_artist, st.artist);
+        set_text(s_album, st.album);
         char pos[24];
         snprintf(pos, sizeof(pos), "%lu:%02lu", (unsigned long)(st.position_ms / 60000),
                  (unsigned long)(st.position_ms / 1000 % 60));
