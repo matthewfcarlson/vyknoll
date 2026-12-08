@@ -458,14 +458,18 @@ and a test key pair):
 Also update CLAUDE.md (secrets now in NVS; the release flow) when steps 1 and 9
 land.
 
-## Open questions
+## Decisions (2026-12-08)
 
-- Is 4 hours (plus or minus 30 minutes) right, and is a long press on the room
-  button acceptable for the About sheet?
-- Should automatic install be the default (`auto`), or should a release only show
-  "available" until someone taps Install (`notify`)?
-- Is a coredump partition carved from the unused `storage` partition OK, or is
-  `storage` reserved for something planned?
-- Is Plex PIN linking worth doing, or is the USB console enough for the token?
-- Where does the offline backup of the `OTA_SIGNING_KEY` private key live (for
-  example a password manager)? Losing it means a USB flash with a new key.
+- Check every 4 hours (plus or minus 30 minutes).
+- Updates install on their own (`auto`), protected by the rollback in section 5.
+- A 64 KB `coredump` partition comes out of the unused `storage` partition.
+- A long press on the room button opens the About sheet.
+- Plex is linked with a code shown on screen (Plex PIN linking: the board shows
+  a 4-character code, the user approves it at plex.tv/link). This becomes part
+  of the setup work in section 1 rather than "later"; the USB console stays as
+  a fallback.
+- The signing private key lives in this repo as a gitignored file (for
+  example `firmware/ota_signing_key.pem`, added to `.gitignore` before it is
+  generated), plus the `OTA_SIGNING_KEY` repository secret for CI. A
+  gitignored file is not backed up by git: losing the laptop and the secret
+  together means the next update goes over USB with a new public key.
