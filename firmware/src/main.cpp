@@ -4,7 +4,9 @@
 // native USB port (see console.cpp).
 // Wi-Fi credentials are set with `pio run -t menuconfig` -> Vyknoll.
 
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "app.h"
 #include "console.h"
@@ -28,6 +30,57 @@
 #include "ui.h"
 
 static const char *TAG = "vyknoll";
+
+// C++ allocations (every std::string, vector, deque and `new` in the app,
+// and NVS's page caches) go to PSRAM first. Plain malloc keeps IDF's rule
+// (under CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, internal RAM first): the
+// decoders, mbedTLS, lwIP and the drivers are C and choose for themselves.
+// Internal RAM is what runs out on this board: a 100-track playlist's URLs,
+// titles and cache entries took about 60 KB of it, and the board crashed
+// (an SD transfer could not get its DMA buffer). Nothing C++ here is used
+// with the cache disabled or by DMA; the ISRs touch only statics. Flash
+// writes from a PSRAM buffer (NVS) are bounced by esp_flash_write.
+// Defined here, in a file that is always linked, so these replace
+// libstdc++'s (check the map: _Znwj must come from main.cpp.o).
+static void *psram_first(size_t n)
+{
+    if (n == 0) {
+        n = 1;
+    }
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : heap_caps_malloc(n, MALLOC_CAP_DEFAULT);
+}
+
+void *operator new(size_t n)
+{
+    void *p = psram_first(n);
+    if (!p) {
+        abort(); // no exceptions: what libstdc++'s operator new does then
+    }
+    return p;
+}
+
+void *operator new[](size_t n)
+{
+    return operator new(n);
+}
+
+void *operator new(size_t n, const std::nothrow_t &) noexcept
+{
+    return psram_first(n);
+}
+
+void *operator new[](size_t n, const std::nothrow_t &) noexcept
+{
+    return psram_first(n);
+}
+
+void operator delete(void *p) noexcept { free(p); }
+void operator delete[](void *p) noexcept { free(p); }
+void operator delete(void *p, size_t) noexcept { free(p); }
+void operator delete[](void *p, size_t) noexcept { free(p); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { free(p); }
+void operator delete[](void *p, const std::nothrow_t &) noexcept { free(p); }
 
 static EventGroupHandle_t s_wifi_events;
 static constexpr EventBits_t WIFI_CONNECTED = BIT0;
@@ -97,8 +150,16 @@ extern "C" void app_main(void)
     settings_init();
     // The display's init bus shares pins with the SD card: display first.
     bool has_display = display_start();
-    storage_mount();
-    cache_init();
+    if (storage_mount()) {
+        cache_init();
+    } else {
+        // A card left mid-transfer by a panic can need longer to come back.
+        storage_retry_in_background(player_busy, [] {
+            if (cache_init()) {
+                prefill_start(); // waits its own boot delay, then needs Wi-Fi
+            }
+        });
+    }
     wifi_start();
     receivers_init();
     player_start();

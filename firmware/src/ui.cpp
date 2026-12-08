@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <strings.h>
@@ -391,11 +392,26 @@ std::vector<PlexAlbum> s_album_cache, s_playlist_cache;
 bool s_browse_loaded;
 constexpr int ALBUM_COUNT = 40;
 
+// A row's user data: the key, a NUL, then the title (one allocation).
+char *row_data(const std::string &key, const std::string &title)
+{
+    char *d = static_cast<char *>(malloc(key.size() + title.size() + 2));
+    if (d) {
+        memcpy(d, key.c_str(), key.size() + 1);
+        memcpy(d + key.size() + 1, title.c_str(), title.size() + 1);
+    }
+    return d;
+}
+
 void album_chosen(lv_event_t *e)
 {
     const char *key = static_cast<const char *>(lv_event_get_user_data(e));
+    if (!key) {
+        return;
+    }
+    const char *title = key + strlen(key) + 1;
     lv_screen_load(s_main);
-    if (!app_play_album(plex_ref(key).c_str())) {
+    if (!app_play_album(plex_ref(key).c_str(), title)) {
         open_rooms(nullptr); // no room yet: pick one first
     }
 }
@@ -450,7 +466,7 @@ void fill_albums()
         lv_obj_set_style_text_color(artist, lv_color_hex(MUTED), 0);
         lv_obj_set_pos(artist, 16, 42);
 
-        char *key = strdup(a.key.c_str());
+        char *key = row_data(a.key, a.title);
         lv_obj_add_event_cb(row, album_chosen, LV_EVENT_CLICKED, key);
         lv_obj_add_event_cb(
             row, [](lv_event_t *e) { free(lv_event_get_user_data(e)); }, LV_EVENT_DELETE, key);
@@ -732,18 +748,27 @@ void refresh(lv_timer_t *)
     PlayerStatus st = player_status();
     update_quiet(st.state);
     bool active = st.state == PlayerState::Playing || st.state == PlayerState::Paused;
-    // Connecting shows what is coming once the album is known.
-    bool connecting = st.state == PlayerState::Connecting && st.album[0];
+    // Connecting shows what is coming: "Loading" (and the title, if the
+    // play came from the screen) while the track list is fetched, then the
+    // album once it is known.
+    bool connecting = st.state == PlayerState::Connecting &&
+                      (st.album[0] || st.loading || st.pending_title[0]);
     Layout layout = active ? PLAYING : connecting ? CONNECTING : IDLE;
 
     apply_layout(layout);
     art_request(layout != IDLE ? st.art : "");
     if (layout == CONNECTING) {
-        set_text(s_title, st.album);
+        const char *title = st.album[0] ? st.album : st.pending_title;
+        const char *placeholder = st.loading ? "Loading..." : "Connecting...";
+        set_text(s_title, title[0] ? title : placeholder);
         set_text(s_artist, st.artist);
         lv_label_set_text(s_album, "");
-        std::string line = std::string(st.shuffled ? LV_SYMBOL_SHUFFLE "  " : "") +
-                           "Connecting to " + st.receiver + "...";
+        std::string line;
+        if (title[0]) {
+            line = std::string(st.shuffled ? LV_SYMBOL_SHUFFLE "  " : "") +
+                   (st.loading ? std::string("Loading...")
+                               : std::string("Connecting to ") + st.receiver + "...");
+        }
         set_text(s_subtitle, line.c_str());
     } else if (active) {
         set_text(s_title, st.track);

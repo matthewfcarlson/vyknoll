@@ -23,6 +23,9 @@ struct PlayerStatus {
     bool shuffled;        // a playlist, played in random order
     bool loading;         // opening a track (waiting for its download)
     char message[80];     // why the last play failed (state Error), else ""
+    // Connecting with loading set: the track list is being fetched; this is
+    // what was asked for (an album or playlist title), or "" if unknown.
+    char pending_title[128];
 };
 
 void player_start();
@@ -31,7 +34,13 @@ void player_start();
 // the single file `path` on `receivers`: one name (mDNS name or IP) or
 // several separated by commas, which play in sync. Replaces whatever is
 // playing.
-void player_play(const char *receivers, const char *path);
+// title: what to show while the track list loads (the UI knows it when a
+// row is tapped; a tag does not), or nullptr.
+void player_play(const char *receivers, const char *path, const char *title = nullptr);
+
+// True while a play starts (Connecting) or audio streams: background work
+// (prefill, SD retries) waits.
+bool player_busy();
 
 // Changes the rooms (same format). While music plays, new rooms join in
 // sync and removed ones stop; otherwise it applies to the next play.

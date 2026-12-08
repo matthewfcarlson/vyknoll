@@ -23,7 +23,10 @@ bool cache_init();
 bool cache_ready();
 
 // The tracks of the album being played, in order; `from` is played first.
-// Downloads follow this order (from, from+1, ..., then the earlier ones).
+// Downloads follow this order (from, from+1, ..., then the earlier ones),
+// at most CACHE_WANT_MAX of them (each costs a stat() on the card under the
+// cache lock): for a longer list, call again as playback moves on.
+constexpr int CACHE_WANT_MAX = 24;
 void cache_want(const std::vector<std::string> &urls, int from);
 
 // A decoder for url, read from the card. Waits (up to timeout_ms) until the

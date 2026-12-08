@@ -1,5 +1,6 @@
 #include "prefill.h"
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "player.h"
 #include "plex.h"
 #include "sdkconfig.h"
 #include "settings.h"
@@ -28,14 +30,22 @@ TaskHandle_t s_task;
 
 // Nothing (not even a track list request) while audio streams: the air
 // and internal RAM belong to the stream.
+// Also while a play starts: the track list fetch, the connections and the
+// first download need the RAM (prefill running then was part of the crash
+// on 2026-12-08).
+bool busy()
+{
+    return cache_streaming() || player_busy();
+}
+
 void wait_while_streaming()
 {
-    if (!cache_streaming()) {
+    if (!busy()) {
         return;
     }
     const char *was = (const char *)s_state;
     s_state = "waiting while audio plays";
-    while (cache_streaming()) {
+    while (busy()) {
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
     s_state = was;
@@ -122,8 +132,14 @@ void prefill_task(void *)
 
 void prefill_start()
 {
+    // Also called when the SD card mounts late (storage_retry_in_background):
+    // only the first call starts the task.
+    static std::atomic<bool> started;
     if (CONFIG_VYKNOLL_PREFILL_RECENT < 0 || !cache_ready() || !plex_configured()) {
         s_state = "off";
+        return;
+    }
+    if (started.exchange(true)) {
         return;
     }
     psram_task(prefill_task, "prefill", 6 * 1024, nullptr, 1, &s_task, 0);

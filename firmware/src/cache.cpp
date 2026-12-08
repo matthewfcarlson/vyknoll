@@ -785,6 +785,9 @@ std::string cache_key(const char *url)
 
 bool cache_init()
 {
+    if (s_ready) {
+        return true;
+    }
     if (!storage_mounted()) {
         ESP_LOGW(TAG, "no SD card: tracks stream over HTTP without caching");
         return false;
@@ -825,7 +828,8 @@ void cache_want(const std::vector<std::string> &urls, int from)
     }
     s_queue.clear(); // the album being played replaces any prefill
     size_t n = urls.size();
-    for (size_t i = 0; i < n; i++) {
+    size_t count = n < (size_t)CACHE_WANT_MAX ? n : (size_t)CACHE_WANT_MAX;
+    for (size_t i = 0; i < count; i++) {
         Entry *e = entry_for(urls[((size_t)from + i) % n].c_str());
         e->fails = 0;
         e->prefill = false;

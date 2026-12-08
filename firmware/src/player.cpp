@@ -36,6 +36,7 @@ struct Command {
     int value;
     char receiver[256]; // room names separated by commas
     char path[512];     // percent-encoded album URLs get long
+    char title[128];    // what the screen shows while the tracks load ("" if unknown)
 };
 
 // How long an idle session is kept open after playback ends, so the next
@@ -125,6 +126,7 @@ std::vector<std::string> split_rooms(const char *list)
 std::vector<std::string> s_tracks;
 std::vector<TrackInfo> s_track_info; // from the library (Plex); may be empty
 int s_index;
+int s_want_from; // the track cache_want was last given (it queues CACHE_WANT_MAX from there)
 audio_file_t *s_file;
 uint64_t s_frames_played;
 int64_t s_idle_since;
@@ -596,14 +598,20 @@ void poll_pending(bool joining)
     }
 }
 
-// Connects the rooms (in parallel) and starts the ones ready on one
-// timeline. Waits a little for the others so they start together, but not
-// for a room that is slow or gone: those join the playing group later.
-bool connect_to(const char *receivers)
+// Starts connecting the rooms (in parallel, background tasks).
+void connect_start(const char *receivers)
 {
     s_rooms = split_rooms(receivers);
     s_failed.clear(); // an explicit play tries every room again
     update_members();
+}
+
+// Waits for the connections connect_start began and starts the rooms ready
+// on one timeline. Waits a little for the others so they start together,
+// but not for a room that is slow or gone: those join the playing group
+// later.
+bool connect_finish()
+{
     int64_t first_ready = 0;
     while (!s_pending.empty()) {
         if (s_member_count > 0) {
@@ -673,6 +681,25 @@ void announce_track()
     }
 }
 
+// Downloads follow the playing track (cache_want), in windows of
+// CACHE_WANT_MAX tracks: a 100-track playlist queued at once cost a stat()
+// per track on the card (8 s before the speakers were even contacted) and
+// an entry per track in RAM. Moved on one track at a time, so each call
+// adds one new entry; the window always covers the next HEAD tracks.
+void want(int from)
+{
+    s_want_from = from;
+    cache_want(s_tracks, from);
+}
+
+void want_ahead(int index)
+{
+    int n = (int)s_tracks.size();
+    if (n > CACHE_WANT_MAX && index > s_want_from && index < n) {
+        want(index);
+    }
+}
+
 bool open_track(int index)
 {
     close_file();
@@ -692,6 +719,7 @@ bool open_track(int index)
         }
         if (s_file) {
             s_index = index;
+            want_ahead(index);
             ESP_LOGI(TAG, "track %d/%d: %s (%u Hz, %u ch)", index + 1, (int)s_tracks.size(),
                      s_tracks[index].c_str(), (unsigned)audio_file_source_rate(s_file),
                      (unsigned)audio_file_source_channels(s_file));
@@ -729,7 +757,24 @@ void handle(const Command &c)
         prefetch_cancel();
         close_file();
         set_message("");
+        // Feedback at once: fetching a Plex track list takes 1-2 s (more for
+        // a playlist). The screen shows "Loading" (and the title, when the
+        // UI started the play) until the tracks are known.
+        s_tracks.clear();
+        s_track_info.clear();
+        s_index = -1;
+        snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%.63s", c.receiver);
+        {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            snprintf(s_status.pending_title, sizeof(s_status.pending_title), "%s", c.title);
+            s_status.shuffled = plex_is_playlist(c.path);
+            s_status.loading = true;
+            xSemaphoreGive(s_lock);
+        }
+        update_status();
+        set_state(PlayerState::Connecting);
         s_tracks = collect_tracks(c.path, &s_track_info);
+        set_loading(false);
         if (s_tracks.empty()) {
             ESP_LOGE(TAG, "nothing playable in %s", c.path);
             set_message(is_plex_ref(c.path) && !plex_offline() ? "Could not reach Plex"
@@ -749,18 +794,12 @@ void handle(const Command &c)
             }
             ESP_LOGI(TAG, "shuffled %u tracks", (unsigned)s_tracks.size());
         }
-        {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_status.shuffled = plex_is_playlist(c.path);
-            xSemaphoreGive(s_lock);
-        }
-        // Start downloading while the speakers connect.
-        cache_want(s_tracks, 0);
-        s_index = -1;
-        snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%.63s", c.receiver);
         update_status();
-        set_state(PlayerState::Connecting);
-        if (!connect_to(c.receiver)) {
+        // The connectors start first (their stacks are internal RAM, taken
+        // before anything else can), then the downloads, while they pair.
+        connect_start(c.receiver);
+        want(0);
+        if (!connect_finish()) {
             disconnect();
             char msg[80];
             snprintf(msg, sizeof(msg), "%.60s did not answer", c.receiver);
@@ -814,7 +853,7 @@ void handle(const Command &c)
             // Downloads follow from the new track (and the next ones get
             // their head start early, see cache.cpp head_job).
             if (target < (int)s_tracks.size()) {
-                cache_want(s_tracks, target);
+                want(target);
             }
             if (!open_track(target)) {
                 finish_playlist();
@@ -974,7 +1013,8 @@ void player_start()
     if (s_queue) {
         return;
     }
-    s_queue = xQueueCreate(8, sizeof(Command));
+    // ~7 KB of commands (long paths): PSRAM, only tasks touch it.
+    s_queue = xQueueCreateWithCaps(8, sizeof(Command), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock = xSemaphoreCreateMutex();
     s_status = {};
     s_status.state = PlayerState::Idle;
@@ -984,13 +1024,25 @@ void player_start()
     xTaskCreatePinnedToCore(player_task, "player", 24 * 1024, nullptr, 6, nullptr, 1);
 }
 
-void player_play(const char *receiver, const char *path)
+void player_play(const char *receiver, const char *path, const char *title)
 {
     Command c = {};
     c.cmd = Cmd::Play;
     snprintf(c.receiver, sizeof(c.receiver), "%s", receiver);
     snprintf(c.path, sizeof(c.path), "%s", path);
+    snprintf(c.title, sizeof(c.title), "%s", title ? title : "");
     send(c);
+}
+
+bool player_busy()
+{
+    if (!s_lock) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool busy = s_status.state == PlayerState::Connecting || s_status.state == PlayerState::Playing;
+    xSemaphoreGive(s_lock);
+    return busy;
 }
 
 void player_set_rooms(const char *receivers)
@@ -1001,11 +1053,11 @@ void player_set_rooms(const char *receivers)
     send(c);
 }
 
-void player_stop() { send({Cmd::Stop, 0, {}, {}}); }
-void player_pause() { send({Cmd::Pause, 0, {}, {}}); }
-void player_next() { send({Cmd::Next, 0, {}, {}}); }
-void player_prev() { send({Cmd::Prev, 0, {}, {}}); }
-void player_set_volume(int pct) { send({Cmd::Volume, pct, {}, {}}); }
+void player_stop() { send({Cmd::Stop, 0, {}, {}, {}}); }
+void player_pause() { send({Cmd::Pause, 0, {}, {}, {}}); }
+void player_next() { send({Cmd::Next, 0, {}, {}, {}}); }
+void player_prev() { send({Cmd::Prev, 0, {}, {}, {}}); }
+void player_set_volume(int pct) { send({Cmd::Volume, pct, {}, {}, {}}); }
 
 PlayerStatus player_status()
 {

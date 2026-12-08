@@ -38,7 +38,7 @@ void app_tag_placed(const char *uid_hex)
     app_play_album(path.c_str());
 }
 
-bool app_play_album(const char *ref)
+bool app_play_album(const char *ref, const char *title)
 {
     std::string room = settings_rooms_joined();
     if (room.empty()) {
@@ -46,7 +46,7 @@ bool app_play_album(const char *ref)
         return false;
     }
     ESP_LOGI(TAG, "playing %s on %s", ref, room.c_str());
-    player_play(room.c_str(), ref);
+    player_play(room.c_str(), ref, title);
     return true;
 }
 

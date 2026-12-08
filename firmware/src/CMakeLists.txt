@@ -6,3 +6,11 @@ idf_component_register(
     PRIV_REQUIRES airplay_sender audio_decode esp_wifi esp_netif esp_event esp_timer
                   nvs_flash fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_i2c
                   esp_driver_gpio esp_driver_usb_serial_jtag esp_lcd esp_http_client json lvgl__lvgl)
+
+# SD transfers check for internal DMA memory first (storage.cpp): ESP-IDF's
+# SPI master crashes when its temporary RX buffer cannot be allocated.
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=spi_device_transmit"
+    "-Wl,--wrap=spi_device_polling_transmit"
+    "-Wl,--wrap=sdmmc_read_sectors"
+    "-Wl,--wrap=sdmmc_write_sectors")
