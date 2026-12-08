@@ -40,7 +40,14 @@ std::string plex_ref(const std::string &key);
 // The music library's most recently added albums (at most count).
 std::vector<PlexAlbum> plex_recent_albums(int count);
 
-// Track file URLs of an album, in disc and track order. Empty on failure.
+// Audio playlists ("playlist:<ratingKey>" keys; artist holds "N tracks").
+std::vector<PlexAlbum> plex_playlists();
+// True for "plex:playlist:<key>": played shuffled.
+bool plex_is_playlist(const char *ref);
+
+// Track file URLs of an album, in disc and track order, or of a playlist
+// (all of a small one, 100 from random places in a large one, in playlist
+// order: the player shuffles). Empty on failure.
 // If info is given, it gets one entry per returned URL.
 std::vector<std::string> plex_album_tracks(const char *ref_or_key,
                                            std::vector<TrackInfo> *info = nullptr);

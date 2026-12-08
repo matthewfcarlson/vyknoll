@@ -116,7 +116,7 @@ static void run(int argc, char **argv)
         printf("playback: play <receiver> <path> | stop | pause | next | prev | vol <0-100> | status\n"
                "rooms:    scan | room [name[,name...]] | rooms (open the picker on screen)\n"
                "cache:    cache [water H L reserveMB | evict] (tracks; eviction test) | prefill [now] (state; now: start a pass)\n"
-               "plex:     albums [n] (recently added) | album <plex:key|url|path> (plays in the rooms)\n"
+               "plex:     albums [n] (recently added) | playlists | album <plex:key|plex:playlist:key|url|path> (plays in the rooms; playlists shuffled)\n"
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
@@ -227,6 +227,10 @@ static void run(int argc, char **argv)
     } else if (strcmp(c, "albums") == 0) {
         for (const auto &a : plex_recent_albums(argc > 1 ? atoi(argv[1]) : 20)) {
             printf("  %-12s %s - %s\n", plex_ref(a.key).c_str(), a.artist.c_str(), a.title.c_str());
+        }
+    } else if (strcmp(c, "playlists") == 0) {
+        for (const auto &a : plex_playlists()) {
+            printf("  %-22s %s (%s)\n", plex_ref(a.key).c_str(), a.title.c_str(), a.artist.c_str());
         }
     } else if (strcmp(c, "album") == 0 && argc >= 2) {
         app_play_album(argv[1]); // as if its tag were placed

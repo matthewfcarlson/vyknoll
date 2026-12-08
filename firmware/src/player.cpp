@@ -13,6 +13,7 @@
 #include "airplay_sender.h"
 #include "audio_file.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "cache.h"
 #include "http_stream.h"
@@ -250,6 +251,20 @@ void set_state(PlayerState st)
     cache_set_streaming(st == PlayerState::Playing);
 }
 
+void set_message(const char *msg)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_status.message, sizeof(s_status.message), "%s", msg);
+    xSemaphoreGive(s_lock);
+}
+
+void set_loading(bool loading)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_status.loading = loading;
+    xSemaphoreGive(s_lock);
+}
+
 void update_status()
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -281,6 +296,13 @@ void update_status()
             snprintf(s_status.artist, sizeof(s_status.artist), "%s", m->artist);
             snprintf(s_status.album, sizeof(s_status.album), "%s", m->album);
         }
+    } else if (!s_track_info.empty()) {
+        // Connecting: what is about to play.
+        const TrackInfo &first = s_track_info[0];
+        s_status.track[0] = 0;
+        snprintf(s_status.art, sizeof(s_status.art), "%s", first.thumb.c_str());
+        snprintf(s_status.artist, sizeof(s_status.artist), "%s", first.artist.c_str());
+        snprintf(s_status.album, sizeof(s_status.album), "%s", first.album.c_str());
     } else {
         s_status.track[0] = 0;
         s_status.art[0] = 0;
@@ -658,10 +680,12 @@ bool open_track(int index)
     while (index >= 0 && index < (int)s_tracks.size()) {
         const char *p = s_tracks[index].c_str();
         int64_t t0 = esp_timer_get_time();
+        set_loading(true); // the screen says "Loading" if this takes a while
         s_file = take_prefetched(index);
         if (!s_file) {
             s_file = open_source(p, true);
         }
+        set_loading(false);
         int64_t open_ms = (esp_timer_get_time() - t0) / 1000;
         if (open_ms > 100) {
             ESP_LOGW(TAG, "track open took %lld ms", open_ms);
@@ -704,17 +728,46 @@ void handle(const Command &c)
     case Cmd::Play: {
         prefetch_cancel();
         close_file();
+        set_message("");
         s_tracks = collect_tracks(c.path, &s_track_info);
         if (s_tracks.empty()) {
             ESP_LOGE(TAG, "nothing playable in %s", c.path);
+            set_message(is_plex_ref(c.path) && !plex_offline() ? "Could not reach Plex"
+                                                               : "Nothing to play");
+            update_status();
             set_state(PlayerState::Error);
             return;
         }
+        // Playlists always play shuffled; albums in order.
+        if (plex_is_playlist(c.path)) {
+            for (size_t i = s_tracks.size(); i > 1; i--) {
+                size_t j = esp_random() % i;
+                std::swap(s_tracks[i - 1], s_tracks[j]);
+                if (s_track_info.size() == s_tracks.size()) {
+                    std::swap(s_track_info[i - 1], s_track_info[j]);
+                }
+            }
+            ESP_LOGI(TAG, "shuffled %u tracks", (unsigned)s_tracks.size());
+        }
+        {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_status.shuffled = plex_is_playlist(c.path);
+            xSemaphoreGive(s_lock);
+        }
         // Start downloading while the speakers connect.
         cache_want(s_tracks, 0);
+        s_index = -1;
+        snprintf(s_connected_receiver, sizeof(s_connected_receiver), "%.63s", c.receiver);
+        update_status();
         set_state(PlayerState::Connecting);
         if (!connect_to(c.receiver)) {
             disconnect();
+            char msg[80];
+            snprintf(msg, sizeof(msg), "%.60s did not answer", c.receiver);
+            set_message(msg);
+            s_tracks.clear();
+            s_track_info.clear();
+            update_status();
             set_state(PlayerState::Error);
             return;
         }
@@ -722,6 +775,7 @@ void handle(const Command &c)
             set_state(PlayerState::Playing);
         } else {
             ESP_LOGE(TAG, "no track of %s could be opened", c.path);
+            set_message("No track could be played");
             finish_playlist();
             set_state(PlayerState::Error); // "Could not play" on screen
         }

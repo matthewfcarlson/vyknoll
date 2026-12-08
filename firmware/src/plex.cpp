@@ -316,24 +316,17 @@ std::vector<PlexAlbum> plex_recent_albums(int count)
     return out;
 }
 
-std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<TrackInfo> *info)
+namespace {
+
+struct Track {
+    int disc, index;
+    std::string url;
+    TrackInfo info;
+};
+
+// The tracks of an album's children or a playlist's items.
+void parse_tracks(const cJSON *doc, std::vector<Track> &tracks)
 {
-    std::vector<std::string> out;
-    const char *key = is_plex_ref(ref_or_key) ? ref_or_key + strlen(REF_PREFIX) : ref_or_key;
-    char save_as[40];
-    bool numeric = key[0] && strspn(key, "0123456789") == strlen(key);
-    snprintf(save_as, sizeof(save_as), "album_%.24s.json", key);
-    cJSON *doc = get_json(std::string("/library/metadata/") + key + "/children",
-                         numeric ? save_as : nullptr);
-    if (!doc) {
-        return out;
-    }
-    struct Track {
-        int disc, index;
-        std::string url;
-        TrackInfo info;
-    };
-    std::vector<Track> tracks;
     const cJSON *t;
     cJSON_ArrayForEach(t, items(doc, "Metadata"))
     {
@@ -389,16 +382,115 @@ std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<T
                            str(t, "parentTitle"), str(t, "parentThumb"),
                            (uint32_t)std::max(0, num(t, "duration"))}});
     }
-    cJSON_Delete(doc);
-    std::stable_sort(tracks.begin(), tracks.end(), [](const Track &a, const Track &b) {
-        return a.disc != b.disc ? a.disc < b.disc : a.index < b.index;
-    });
+}
+
+void split(std::vector<Track> &tracks, std::vector<std::string> &out, std::vector<TrackInfo> *info)
+{
     for (auto &tr : tracks) {
         out.push_back(std::move(tr.url));
         if (info) {
             info->push_back(std::move(tr.info));
         }
     }
+}
+
+constexpr const char *PLAYLIST = "playlist:";
+constexpr int PLAYLIST_MAX = 100; // tracks taken from a playlist per play
+constexpr int PLAYLIST_WINDOW = 20;
+
+// A playlist's tracks: all of a small one; from a large one (up to 17k),
+// PLAYLIST_MAX tracks in windows at random offsets (Plex ignores
+// sort=random on playlist items). The caller shuffles.
+bool playlist_tracks(const char *key, std::vector<Track> &tracks)
+{
+    char path[128];
+    char save_as[40];
+    bool numeric = key[0] && strspn(key, "0123456789") == strlen(key);
+    snprintf(save_as, sizeof(save_as), "playlist_%.24s.json", key);
+    snprintf(path, sizeof(path), "/playlists/%s/items?X-Plex-Container-Start=0&X-Plex-Container-Size=%d",
+             key, PLAYLIST_MAX);
+    cJSON *doc = get_json(path, numeric ? save_as : nullptr);
+    if (!doc) {
+        return false;
+    }
+    const cJSON *mc = cJSON_GetObjectItemCaseSensitive(doc, "MediaContainer");
+    int total = num(mc, "totalSize");
+    if (total <= PLAYLIST_MAX) {
+        parse_tracks(doc, tracks);
+        cJSON_Delete(doc);
+        return true;
+    }
+    cJSON_Delete(doc);
+    int windows = PLAYLIST_MAX / PLAYLIST_WINDOW;
+    int span = total / windows; // one window per span, at a random place in it
+    for (int w = 0; w < windows; w++) {
+        int start = w * span + (int)(esp_random() % (uint32_t)std::max(1, span - PLAYLIST_WINDOW));
+        snprintf(path, sizeof(path),
+                 "/playlists/%s/items?X-Plex-Container-Start=%d&X-Plex-Container-Size=%d", key,
+                 start, PLAYLIST_WINDOW);
+        if ((doc = get_json(path))) {
+            parse_tracks(doc, tracks);
+            cJSON_Delete(doc);
+        }
+    }
+    ESP_LOGI(TAG, "playlist %s: %u of %d tracks at random", key, (unsigned)tracks.size(), total);
+    return !tracks.empty();
+}
+
+} // namespace
+
+bool plex_is_playlist(const char *ref)
+{
+    const char *key = is_plex_ref(ref) ? ref + strlen(REF_PREFIX) : ref;
+    return strncmp(key, PLAYLIST, strlen(PLAYLIST)) == 0;
+}
+
+std::vector<PlexAlbum> plex_playlists()
+{
+    std::vector<PlexAlbum> out;
+    cJSON *doc = get_json("/playlists?playlistType=audio", "playlists.json");
+    if (!doc) {
+        return out;
+    }
+    const cJSON *m;
+    cJSON_ArrayForEach(m, items(doc, "Metadata"))
+    {
+        int n = num(m, "leafCount");
+        if (n <= 0) {
+            continue;
+        }
+        char count[32];
+        snprintf(count, sizeof(count), "%d track%s", n, n == 1 ? "" : "s");
+        out.push_back({std::string(PLAYLIST) + str(m, "ratingKey"), str(m, "title"), count});
+    }
+    cJSON_Delete(doc);
+    return out;
+}
+
+std::vector<std::string> plex_album_tracks(const char *ref_or_key, std::vector<TrackInfo> *info)
+{
+    std::vector<std::string> out;
+    const char *key = is_plex_ref(ref_or_key) ? ref_or_key + strlen(REF_PREFIX) : ref_or_key;
+    std::vector<Track> tracks;
+    if (strncmp(key, PLAYLIST, strlen(PLAYLIST)) == 0) {
+        playlist_tracks(key + strlen(PLAYLIST), tracks);
+        split(tracks, out, info);
+        return out;
+    }
+    char save_as[40];
+    bool numeric = key[0] && strspn(key, "0123456789") == strlen(key);
+    snprintf(save_as, sizeof(save_as), "album_%.24s.json", key);
+    cJSON *doc = get_json(std::string("/library/metadata/") + key + "/children",
+                         numeric ? save_as : nullptr);
+    if (!doc) {
+        return out;
+    }
+    parse_tracks(doc, tracks);
+    cJSON_Delete(doc);
+    std::stable_sort(tracks.begin(), tracks.end(), [](const Track &a, const Track &b) {
+        return a.disc != b.disc ? a.disc < b.disc : a.index < b.index;
+    });
+    split(tracks, out, info);
     ESP_LOGI(TAG, "album %s: %u tracks", key, (unsigned)out.size());
     return out;
 }

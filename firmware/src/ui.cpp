@@ -48,10 +48,13 @@ lv_obj_t *s_transport; // prev / play / next: shown only with a record on
 lv_obj_t *s_browse;    // "Browse albums": shown when idle
 lv_obj_t *s_album;     // album name (now playing only)
 lv_obj_t *s_art_box;   // rounded frame for the cover
+lv_obj_t *s_room_btn;  // room selector (narrower while the eject button shows)
+lv_obj_t *s_eject;     // stop: "lift the record"
 lv_obj_t *s_art;       // the cover image
 lv_image_dsc_t s_art_dsc;
 uint16_t *s_art_pixels;
-int s_layout = -1;     // 0 idle, 1 now playing
+int s_layout = -1;     // Layout
+enum Layout { IDLE, CONNECTING, PLAYING };
 
 lv_obj_t *s_rooms;      // room picker screen
 lv_obj_t *s_room_list;
@@ -335,9 +338,13 @@ void build_rooms()
 //
 // Sample albums from Plex: tapping one does what placing its record does.
 
-lv_obj_t *s_albums;      // album list screen
+lv_obj_t *s_albums;      // browse screen: albums or playlists
 lv_obj_t *s_album_list;
-std::vector<PlexAlbum> s_album_cache; // owned by the LVGL side (under DisplayLock)
+lv_obj_t *s_tab_albums, *s_tab_playlists;
+bool s_show_playlists;
+// Owned by the LVGL side (under DisplayLock).
+std::vector<PlexAlbum> s_album_cache, s_playlist_cache;
+bool s_browse_loaded;
 constexpr int ALBUM_COUNT = 40;
 
 void album_chosen(lv_event_t *e)
@@ -349,17 +356,30 @@ void album_chosen(lv_event_t *e)
     }
 }
 
+void paint_tabs()
+{
+    for (lv_obj_t *t : {s_tab_albums, s_tab_playlists}) {
+        bool on = (t == s_tab_playlists) == s_show_playlists;
+        lv_obj_set_style_bg_color(t, lv_color_hex(on ? ACCENT : SURFACE), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(t, 0), lv_color_hex(on ? BG : TEXT), 0);
+    }
+}
+
 void fill_albums()
 {
+    paint_tabs();
     lv_obj_clean(s_album_list);
-    if (s_album_cache.empty()) {
+    const auto &list = s_show_playlists ? s_playlist_cache : s_album_cache;
+    if (list.empty()) {
         lv_obj_t *l = lv_label_create(s_album_list);
-        lv_label_set_text(l, plex_configured() ? "Loading albums..."
-                                               : "Plex is not set up (menuconfig: Vyknoll)");
+        lv_label_set_text(l, !plex_configured() ? "Plex is not set up (menuconfig: Vyknoll)"
+                             : !s_browse_loaded ? "Loading..."
+                             : s_show_playlists ? "No playlists"
+                                                : "Could not reach Plex");
         lv_obj_set_style_text_color(l, lv_color_hex(MUTED), 0);
         return;
     }
-    for (const auto &a : s_album_cache) {
+    for (const auto &a : list) {
         lv_obj_t *row = lv_obj_create(s_album_list);
         lv_obj_set_size(row, lv_pct(100), 72);
         lv_obj_set_style_radius(row, 16, 0);
@@ -381,7 +401,8 @@ void fill_albums()
         lv_label_set_long_mode(artist, LV_LABEL_LONG_DOT);
         lv_obj_set_size(artist, 416, lv_font_get_line_height(&vk_font_14));
         lv_obj_set_style_text_font(artist, &vk_font_14, 0);
-        set_text(artist, a.artist.c_str());
+        set_text(artist, s_show_playlists ? (a.artist + "  " LV_SYMBOL_SHUFFLE "  shuffled").c_str()
+                                          : a.artist.c_str());
         lv_obj_set_style_text_color(artist, lv_color_hex(MUTED), 0);
         lv_obj_set_pos(artist, 16, 42);
 
@@ -394,17 +415,23 @@ void fill_albums()
 
 void albums_task(void *)
 {
-    auto *list = new std::vector<PlexAlbum>(plex_recent_albums(ALBUM_COUNT));
+    auto *albums = new std::vector<PlexAlbum>(plex_recent_albums(ALBUM_COUNT));
+    auto *playlists = new std::vector<PlexAlbum>(plex_playlists());
     {
         DisplayLock lock;
-        if (!list->empty()) {
-            s_album_cache = std::move(*list);
-            if (lv_screen_active() == s_albums) {
-                fill_albums();
-            }
+        if (!albums->empty()) {
+            s_album_cache = std::move(*albums);
+        }
+        if (!playlists->empty()) {
+            s_playlist_cache = std::move(*playlists);
+        }
+        s_browse_loaded = true;
+        if (lv_screen_active() == s_albums) {
+            fill_albums();
         }
     }
-    delete list;
+    delete albums;
+    delete playlists;
     vTaskDeleteWithCaps(nullptr);
 }
 
@@ -423,10 +450,29 @@ void build_albums()
     style_screen(s_albums);
     lv_obj_set_style_pad_all(s_albums, 16, 0);
     lv_obj_remove_flag(s_albums, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *title = lv_label_create(s_albums);
-    lv_label_set_text(title, "Albums");
-    lv_obj_set_style_text_font(title, &vk_font_28, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 4, 8);
+    // Albums | Playlists
+    auto tab = [](const char *text, int x, bool playlists) {
+        lv_obj_t *b = lv_button_create(s_albums);
+        lv_obj_set_size(b, 168, 48);
+        lv_obj_set_pos(b, x, 0);
+        lv_obj_set_style_radius(b, 24, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_t *l = lv_label_create(b);
+        lv_label_set_text(l, text);
+        lv_obj_set_style_text_font(l, &vk_font_20, 0);
+        lv_obj_center(l);
+        lv_obj_add_event_cb(
+            b,
+            [](lv_event_t *e) {
+                s_show_playlists = lv_event_get_user_data(e) != nullptr;
+                fill_albums();
+                lv_obj_scroll_to_y(s_album_list, 0, LV_ANIM_OFF);
+            },
+            LV_EVENT_CLICKED, playlists ? (void *)1 : nullptr);
+        return b;
+    };
+    s_tab_albums = tab("Albums", 0, false);
+    s_tab_playlists = tab("Playlists", 176, true);
 
     lv_obj_t *back = lv_button_create(s_albums);
     lv_obj_set_size(back, 48, 48);
@@ -461,9 +507,9 @@ void build_main()
     lv_obj_remove_flag(s_main, LV_OBJ_FLAG_SCROLLABLE);
 
     // Room selector
-    lv_obj_t *room = lv_button_create(s_main);
+    lv_obj_t *room = s_room_btn = lv_button_create(s_main);
     lv_obj_set_size(room, 432, 56);
-    lv_obj_align(room, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_pos(room, 0, 0);
     lv_obj_set_style_bg_color(room, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_radius(room, 28, 0);
     lv_obj_set_style_shadow_width(room, 0, 0);
@@ -472,6 +518,22 @@ void build_main()
     lv_obj_center(s_room_btn_label);
     update_room_label();
     lv_obj_add_event_cb(room, open_rooms, LV_EVENT_CLICKED, nullptr);
+
+    // Stop (what lifting the record will do), beside the room selector
+    // while something plays.
+    s_eject = lv_button_create(s_main);
+    lv_obj_set_size(s_eject, 56, 56);
+    lv_obj_set_pos(s_eject, 432 - 56, 0);
+    lv_obj_set_style_bg_color(s_eject, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_bg_color(s_eject, lv_color_hex(ACCENT), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(s_eject, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(s_eject, 0, 0);
+    lv_obj_t *ej = lv_label_create(s_eject);
+    lv_label_set_text(ej, LV_SYMBOL_STOP);
+    lv_obj_set_style_text_font(ej, &vk_font_20, 0);
+    lv_obj_center(ej);
+    lv_obj_add_event_cb(s_eject, [](lv_event_t *) { player_stop(); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_flag(s_eject, LV_OBJ_FLAG_HIDDEN);
 
     // Cover (left) and track info (right of it while playing; centred
     // alone when idle, see apply_layout).
@@ -510,7 +572,6 @@ void build_main()
 
     s_hint = lv_label_create(s_main);
     lv_obj_set_style_text_color(s_hint, lv_color_hex(MUTED), 0);
-    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, 150);
 
     // Transport, in a transparent row so it hides as one.
     s_transport = lv_obj_create(s_main);
@@ -539,7 +600,7 @@ void build_main()
     lv_obj_set_style_radius(s_browse, 32, 0);
     lv_obj_set_style_shadow_width(s_browse, 0, 0);
     lv_obj_t *bl = lv_label_create(s_browse);
-    lv_label_set_text(bl, LV_SYMBOL_LIST "  Browse albums");
+    lv_label_set_text(bl, LV_SYMBOL_LIST "  Browse music");
     lv_obj_set_style_text_font(bl, &vk_font_20, 0);
     lv_obj_center(bl);
     lv_obj_add_event_cb(s_browse, open_albums, LV_EVENT_CLICKED, nullptr);
@@ -576,74 +637,105 @@ void label_style(lv_obj_t *l, const lv_font_t *font, int x, int y, int w, int li
     lv_obj_set_pos(l, x, y);
 }
 
-// Idle: "Place a record" centred. Playing: cover on the left, title,
-// artist, album and track number beside it.
-void apply_layout(bool playing)
+// Idle: "Place a record" centred, with a hint (connecting, errors) under
+// it. Connecting and playing: cover on the left, title, artist, album and
+// a status line beside it; transport and progress only while playing.
+void apply_layout(Layout layout)
 {
-    if (s_layout == (int)playing) {
+    if (s_layout == layout) {
         return;
     }
-    s_layout = playing;
-    if (playing) {
+    s_layout = layout;
+    bool active = layout != IDLE;
+    if (active) {
         constexpr int X = ART_SIZE + 16, W = 432 - ART_SIZE - 16;
         label_style(s_title, &vk_font_28, X, 72, W, 3, LV_TEXT_ALIGN_LEFT);
         label_style(s_artist, &vk_font_20, X, 182, W, 1, LV_TEXT_ALIGN_LEFT);
         label_style(s_album, &vk_font_14, X, 210, W, 2, LV_TEXT_ALIGN_LEFT);
         label_style(s_subtitle, &vk_font_14, X, 250, W, 1, LV_TEXT_ALIGN_LEFT);
         lv_obj_remove_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_eject, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(s_room_btn, 432 - 56 - 12);
     } else {
         label_style(s_title, &vk_font_28, 0, 96, 432, 1, LV_TEXT_ALIGN_CENTER);
+        label_style(s_hint, &vk_font_20, 0, 140, 432, 2, LV_TEXT_ALIGN_CENTER);
         lv_obj_add_flag(s_art_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_browse, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_eject, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(s_room_btn, 432);
         lv_label_set_text(s_artist, "");
         lv_label_set_text(s_album, "");
         lv_label_set_text(s_subtitle, "");
     }
+    if (layout == PLAYING) {
+        lv_obj_remove_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_transport, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void fmt_time(char *out, size_t len, uint32_t ms)
+{
+    snprintf(out, len, "%lu:%02lu", (unsigned long)(ms / 60000), (unsigned long)(ms / 1000 % 60));
 }
 
 void refresh(lv_timer_t *)
 {
     PlayerStatus st = player_status();
     bool active = st.state == PlayerState::Playing || st.state == PlayerState::Paused;
+    // Connecting shows what is coming once the album is known.
+    bool connecting = st.state == PlayerState::Connecting && st.album[0];
+    Layout layout = active ? PLAYING : connecting ? CONNECTING : IDLE;
 
-    apply_layout(active);
-    art_request(active ? st.art : "");
-    if (active) {
+    apply_layout(layout);
+    art_request(layout != IDLE ? st.art : "");
+    if (layout == CONNECTING) {
+        set_text(s_title, st.album);
+        set_text(s_artist, st.artist);
+        lv_label_set_text(s_album, "");
+        std::string line = std::string(st.shuffled ? LV_SYMBOL_SHUFFLE "  " : "") +
+                           "Connecting to " + st.receiver + "...";
+        set_text(s_subtitle, line.c_str());
+    } else if (active) {
         set_text(s_title, st.track);
         set_text(s_artist, st.artist);
         set_text(s_album, st.album);
-        char pos[24];
-        snprintf(pos, sizeof(pos), "%lu:%02lu", (unsigned long)(st.position_ms / 60000),
-                 (unsigned long)(st.position_ms / 1000 % 60));
-        if (st.duration_ms > 0) {
-            size_t n = strlen(pos);
-            snprintf(pos + n, sizeof(pos) - n, " / %lu:%02lu",
-                     (unsigned long)(st.duration_ms / 60000),
-                     (unsigned long)(st.duration_ms / 1000 % 60));
+        char line[96], pos[16], dur[16];
+        fmt_time(pos, sizeof(pos), st.position_ms);
+        fmt_time(dur, sizeof(dur), st.duration_ms);
+        const char *shuffle = st.shuffled ? LV_SYMBOL_SHUFFLE "  " : "";
+        if (st.loading) {
+            snprintf(line, sizeof(line), "%sLoading track %d of %d...", shuffle,
+                     st.track_index + 1, st.track_count);
+        } else if (st.state == PlayerState::Paused) {
+            snprintf(line, sizeof(line), "%sPaused  -  %d of %d  -  %s", shuffle,
+                     st.track_index + 1, st.track_count, pos);
+        } else if (st.duration_ms > 0) {
+            snprintf(line, sizeof(line), "%s%d of %d  -  %s / %s", shuffle, st.track_index + 1,
+                     st.track_count, pos, dur);
+        } else {
+            snprintf(line, sizeof(line), "%s%d of %d  -  %s", shuffle, st.track_index + 1,
+                     st.track_count, pos);
         }
-        lv_label_set_text_fmt(s_subtitle, "%d of %d  -  %s", st.track_index + 1,
-                              st.track_count, pos);
-        lv_label_set_text(s_hint, st.state == PlayerState::Paused ? "Paused" : "");
+        set_text(s_subtitle, line);
+    } else if (st.state == PlayerState::Error) {
+        lv_label_set_text(s_title, "Could not play");
+        set_text(s_hint, st.message[0] ? st.message : "");
     } else {
         lv_label_set_text(s_title, "Place a record");
-        lv_label_set_text(s_hint, st.state == PlayerState::Connecting ? "Connecting..."
-                                  : st.state == PlayerState::Error    ? "Could not play"
-                                                                      : "");
+        set_text(s_hint, st.state == PlayerState::Connecting ? "Connecting..." : "");
     }
-    int permille = 0;
+
     if (active && st.duration_ms > 0) {
-        permille = (int)((uint64_t)st.position_ms * 1000 / st.duration_ms);
-    }
-    lv_bar_set_value(s_progress, permille > 1000 ? 1000 : permille, LV_ANIM_OFF);
-    if (active && st.duration_ms == 0) {
-        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
-    } else if (active) {
+        int permille = (int)((uint64_t)st.position_ms * 1000 / st.duration_ms);
+        lv_bar_set_value(s_progress, permille > 1000 ? 1000 : permille, LV_ANIM_OFF);
         lv_obj_remove_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_progress, LV_OBJ_FLAG_HIDDEN);
     }
     lv_label_set_text(s_play_label,
                       st.state == PlayerState::Playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);

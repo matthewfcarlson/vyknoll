@@ -20,6 +20,9 @@ struct PlayerStatus {
     int volume;      // 0..100
     uint32_t position_ms;
     uint32_t duration_ms; // 0 if unknown (MP3 without a full scan)
+    bool shuffled;        // a playlist, played in random order
+    bool loading;         // opening a track (waiting for its download)
+    char message[80];     // why the last play failed (state Error), else ""
 };
 
 void player_start();
