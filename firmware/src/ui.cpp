@@ -667,14 +667,30 @@ void albums_task(void *)
     auto *playlists = new std::vector<PlexAlbum>(plex_playlists());
     {
         DisplayLock lock;
-        if (!albums->empty()) {
+        // Rebuild only for a change: a rebuild drops the covers loaded so far.
+        auto same = [](const std::vector<PlexAlbum> &a, const std::vector<PlexAlbum> &b) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); i++) {
+                if (a[i].key != b[i].key || a[i].title != b[i].title ||
+                    a[i].artist != b[i].artist || a[i].thumb != b[i].thumb) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        bool changed = !s_browse_loaded;
+        if (!albums->empty() && !same(*albums, s_album_cache)) {
             s_album_cache = std::move(*albums);
+            changed = true;
         }
-        if (!playlists->empty()) {
+        if (!playlists->empty() && !same(*playlists, s_playlist_cache)) {
             s_playlist_cache = std::move(*playlists);
+            changed = true;
         }
         s_browse_loaded = true;
-        if (lv_screen_active() == s_albums) {
+        if (changed && lv_screen_active() == s_albums) {
             fill_albums();
         }
     }
