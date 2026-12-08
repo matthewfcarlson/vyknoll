@@ -237,9 +237,10 @@ Entry *head_job()
 }
 
 // Downloads (or resumes) one track. True when it is complete on the card.
-// limit > 0: stop (without counting a failure) once that many bytes are on
-// the card. *yielded: stopped early so head_job() can run.
-bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
+// limit > 0 (a head start): stop once that many bytes are on the card, or
+// early if the playing track's download falls behind. *stopped: it ended
+// on purpose (that, or a yield so head_job() can run), not a failure.
+bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *stopped = nullptr)
 {
     bool transcode = is_transcode(e->url);
     int64_t from = 0;
@@ -290,7 +291,16 @@ bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
                     e->total = from + len;
                 }
             }
-            fd = open(part_path(e).c_str(), O_WRONLY | O_CREAT | (from ? O_APPEND : O_TRUNC), 0644);
+            // Cut the file back to what we resume from: an earlier attempt
+            // may have written past the bytes it published.
+            fd = open(part_path(e).c_str(), O_WRONLY | O_CREAT | (from ? 0 : O_TRUNC), 0644);
+            if (fd >= 0 && from > 0 &&
+                (ftruncate(fd, from) != 0 || lseek(fd, from, SEEK_SET) != from)) {
+                ESP_LOGE(TAG, "%s: cannot resume at %lld (errno %d)", e->key.c_str(),
+                         (long long)from, errno);
+                close(fd);
+                fd = -1;
+            }
             if (fd < 0) {
                 ESP_LOGE(TAG, "%s: cannot write (errno %d)", part_path(e).c_str(), errno);
             }
@@ -339,9 +349,21 @@ bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
         if (eof) {
             break;
         }
-        if (limit > 0 && have >= limit) {
-            ok = false; // a head start: the rest comes later
-            break;
+        if (limit > 0) {
+            bool behind;
+            {
+                Lock lock;
+                Entry *front = s_queue.empty() ? nullptr : s_queue.front();
+                behind = front && front != e && !front->complete && front->reader_pos >= 0 &&
+                         front->have - front->reader_pos < LEAD_BYTES / 2;
+            }
+            if (have >= limit || behind) {
+                if (stopped) {
+                    *stopped = true;
+                }
+                ok = false; // the rest comes later
+                break;
+            }
         }
         // Slow down while audio is streaming, unless the player is close
         // behind this download.
@@ -354,14 +376,14 @@ bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
                 waited_for = e->waiting > 0;
             }
             bool needed = waited_for || (reader >= 0 && have - reader < LEAD_BYTES);
-            if (!needed && limit == 0 && yielded && !transcode) {
+            if (!needed && limit == 0 && stopped && !transcode) {
                 bool heads;
                 {
                     Lock lock;
                     heads = head_job() != nullptr;
                 }
                 if (heads) {
-                    *yielded = true;
+                    *stopped = true;
                     ok = false;
                     break;
                 }
@@ -385,6 +407,7 @@ bool fetch(Entry *e, uint8_t *wbuf, int64_t limit = 0, bool *yielded = nullptr)
     if (fd >= 0) {
         fsync(fd);
         close(fd);
+        synced = have; // everything written is on the card now
         publish(e, synced);
     }
     if (ok) {
@@ -491,9 +514,19 @@ void download_task(void *)
         }
         if (head) {
             ESP_LOGI(TAG, "%s: head start for a quick skip", head->key.c_str());
-            fetch(head, wbuf, START_BYTES);
-            Lock lock;
-            s_downloading = nullptr;
+            bool stopped = false;
+            bool done = fetch(head, wbuf, START_BYTES, &stopped);
+            bool failed = !done && !stopped && !s_preempt;
+            {
+                Lock lock;
+                s_downloading = nullptr;
+                if (failed) {
+                    head->fails++;
+                }
+            }
+            if (failed) {
+                vTaskDelay(pdMS_TO_TICKS(500 * head->fails));
+            }
             continue;
         }
         bool yielded = false;
