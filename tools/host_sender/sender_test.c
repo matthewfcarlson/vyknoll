@@ -217,6 +217,8 @@ typedef struct {
     unsigned got, gaps, out_of_order, syncs, resends;
     uint16_t resend_seq[8];
     int64_t resend_ms[8];
+    unsigned not_kept; /* 8-byte "packet not kept" answers */
+    uint16_t not_kept_seq[8];
     int64_t last_arrival_ms, max_gap_ms; /* inter-arrival, inside the window */
     unsigned in_window;                  /* packets that arrived inside it */
     int64_t gap_from_ms, gap_to_ms;
@@ -270,6 +272,11 @@ static void drain(rx_t *r)
     while ((n = recv(r->ctrl, buf, sizeof(buf), MSG_DONTWAIT)) >= 4) {
         if (buf[1] == 0xD4) {
             r->syncs++;
+        } else if (buf[1] == 0xD6 && n == 8) {
+            if (r->not_kept < 8) {
+                r->not_kept_seq[r->not_kept] = get_be16(buf + 4);
+            }
+            r->not_kept++;
         } else if (buf[1] == 0xD6 && r->resends < 8) {
             r->resend_seq[r->resends] = get_be16(buf + 2);
             r->resend_ms[r->resends] = elapsed_ms();
@@ -892,6 +899,50 @@ static void wrap_test(void)
     s_refused_ms = saved_refused;
 }
 
+/* A resend asked for that is no longer in the backlog gets the 8-byte "not
+ * kept" answer (80 d6 00 01, seq, 00 00), once per request; one still kept
+ * is sent. Without the answer a HomePod can ask for the packet every 100 ms
+ * until the next FLUSH. */
+static void not_kept_test(void)
+{
+    printf("-- resend of a packet no longer kept\n");
+    s_nblocks = 0;
+    rx_t rx[1] = {0};
+    ap_sender_t *g[1] = {member(&rx[0])};
+    reset_stream(g[0], ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0, DEFAULT_LEAD_FRAMES);
+    uint16_t first = g[0]->rtpseq;
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    s_t0 = ap_now_us();
+    for (int i = 0; i < 20; i++) {
+        ap_group_write(g, 1, silence, AP_SENDER_FRAMES_PER_PACKET);
+    }
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(g[0]->control_port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int k = 0; k < 2; k++) {
+        /* Two packets from before the stream (never kept), then one kept. */
+        uint8_t req[8] = {0x80, 0xD5, 0, 1};
+        put_be16(req + 4, k == 0 ? (uint16_t)(first - 50) : (uint16_t)(first + 5));
+        put_be16(req + 6, k == 0 ? 2 : 1);
+        sendto(rx[0].ctrl, req, sizeof(req), 0, (struct sockaddr *)&to, sizeof(to));
+    }
+    ap_group_idle(g, 1, 100);
+    drain(&rx[0]);
+    printf("%u not-kept answers, %u resends\n", rx[0].not_kept, rx[0].resends);
+    CHECK(rx[0].not_kept == 2, "%u not-kept answers (expected 2)\n", rx[0].not_kept);
+    for (unsigned k = 0; k < rx[0].not_kept && k < 2; k++) {
+        CHECK(rx[0].not_kept_seq[k] == (uint16_t)(first - 50 + k), "not-kept answer %u is for %u\n",
+              k, rx[0].not_kept_seq[k]);
+    }
+    CHECK(rx[0].resends == 1 && rx[0].resend_seq[0] == (uint16_t)(first + 5),
+          "%u resends (expected 1, of %u)\n", rx[0].resends, (uint16_t)(first + 5));
+    CHECK(g[0]->st_rtx_miss == 2 && g[0]->st_rtx_not_kept == 2 && g[0]->st_rtx_sent == 1,
+          "stats: %u too old, %u not kept, %u sent\n", (unsigned)g[0]->st_rtx_miss,
+          (unsigned)g[0]->st_rtx_not_kept, (unsigned)g[0]->st_rtx_sent);
+    free_member(g[0], &rx[0]);
+}
+
 /* A receiver that is gone: no answers, no timing requests, no congestion.
  * It must still be dropped after about 10 s. */
 static void dead_test(void)
@@ -1121,6 +1172,7 @@ int main(int argc, char **argv)
     saturated_test();
     lead_test();
     wrap_test();
+    not_kept_test();
     if (!getenv("AP_TEST_QUICK")) {
         priority_test();
         tcp_refused_test();

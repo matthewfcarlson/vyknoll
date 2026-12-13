@@ -226,6 +226,7 @@ struct ap_sender {
     uint32_t st_send_fail;  /* other send errors (packet dropped) */
     uint32_t st_rtx_req, st_rtx_pkts, st_rtx_miss; /* requests, packets asked, too old */
     uint32_t st_rtx_sent, st_rtx_fail; /* resends sent; lost to overflow or errors */
+    uint32_t st_rtx_not_kept;          /* "not kept" answers sent */
     uint32_t st_sync_fail, st_timing_fail;
     uint32_t st_timing_req;               /* timing requests received */
     uint32_t st_fb_sent, st_fb_answered;  /* keep-alives */
@@ -911,6 +912,11 @@ static backlog_entry_t *backlog_get(ap_sender_t *s, uint16_t seq)
  * request shows how far ahead the receiver really holds audio (it should
  * grow with the lead). */
 int ap_probe_withhold_every;
+/* AP_MAX_BACK=<n>: resends of packets more than n back are refused, as if
+ * no longer kept (exercises the "not kept" reply). */
+int ap_probe_max_back;
+/* AP_WITHHOLD_REPLY=1: withheld packets get the "not kept" answer. */
+int ap_probe_withhold_reply;
 
 typedef struct {
     ap_sender_t *s;
@@ -976,6 +982,23 @@ void ap_probe_report_all(void)
 int ap_sender_lead_ms(const ap_sender_t *s);
 #endif
 
+/* The answer to a resend request for a packet we no longer have, as iOS
+ * sends it (OwnTone, outputs/airplay.c packets_resend): 80 d6 00 01, the
+ * sequence number, 00 00. Without it a HomePod may ask for that packet
+ * again every 100 ms until the next FLUSH (section 6 of
+ * documents/airplay-buffering.md); with it, it asks once. Not queued: if the
+ * driver refuses it, the next request gets another. */
+static void send_not_kept(ap_sender_t *s, uint16_t seq)
+{
+    uint8_t p[8] = {0x80, 0xD6, 0x00, 0x01, (uint8_t)(seq >> 8), (uint8_t)seq, 0, 0};
+    int err = udp_send(s->control_fd, &s->rtx_addr, p, sizeof(p));
+    if (err) {
+        tx_queue_full(err); /* counts as congestion */
+    } else {
+        s->st_rtx_not_kept++;
+    }
+}
+
 /* Sends what is queued, oldest first: resends (they are due sooner), then
  * audio in order. Stops at the first send refused for a full Wi-Fi queue
  * and leaves the rest for the next pass; a packet that fails for any other
@@ -1002,6 +1025,9 @@ static unsigned flush_tx(ap_sender_t *s)
                 s->st_txq_full++;
                 return 0;
             }
+        }
+        if (!e) {
+            send_not_kept(s, seq); /* aged out while queued */
         }
         if (!e || err) {
             s->st_rtx_fail++; /* overwritten while queued, or a hard error */
@@ -1052,14 +1078,24 @@ static void handle_control(ap_sender_t *s)
     heard(s);
     uint16_t lost = get_be16(req + 4);
     uint16_t count = get_be16(req + 6);
-    AP_LOGD(TAG, "retransmit request: %u (+%u)", lost, count);
+    AP_LOGD(TAG, "retransmit request: %u (+%u), %u back", lost, count,
+            (unsigned)(uint16_t)(s->rtpseq - lost));
     s->st_rtx_req++;
     s->rtx_addr = from;
     for (uint16_t i = 0; i < count && i < 64; i++) {
         uint16_t seq = (uint16_t)(lost + i);
-        if (!backlog_get(s, seq)) {
+        bool kept = backlog_get(s, seq) != NULL;
+#ifdef AP_SENDER_PROBE
+        if (ap_probe_max_back && (uint16_t)(s->rtpseq - seq) > ap_probe_max_back) {
+            kept = false;
+        }
+#endif
+        if (!kept) {
 #ifdef AP_SENDER_PROBE
             if (probe_asked(s, seq)) {
+                if (ap_probe_withhold_reply) {
+                    send_not_kept(s, seq);
+                }
                 continue; /* withheld on purpose */
             }
 #endif
@@ -1069,6 +1105,7 @@ static void handle_control(ap_sender_t *s)
                         (unsigned)s->backlog_n);
             }
             s->st_rtx_miss++;
+            send_not_kept(s, seq);
             continue;
         }
         s->st_rtx_pkts++;
@@ -1180,18 +1217,20 @@ static void periodic(ap_sender_t *s, int64_t now)
         if (s->next_stats_us) {
             /* late: sent after waiting for room in the Wi-Fi queue; full:
              * sends it refused; drop: lost from our full queue (the receiver
-             * asks again); stall: longest time the sockets were not read. */
+             * asks again); too old: resends asked for that we no longer
+             * have; not kept: answers saying so; stall: longest time the
+             * sockets were not read. */
             AP_LOGI(TAG,
                     "%s: %u packets, %u late, %u full, queue max %u, %u dropped, "
                     "%u failed (errno %d); resends: %u requests, %u packets, %u sent, "
-                    "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms; "
+                    "%u failed, %u too old, %u not kept; sync fail %u, timing fail %u; max stall %u ms; "
                     "timing requests %u; keep-alives %u sent, %u answered, "
                     "longest without an answer %u ms; lead %u ms, queue cap %u",
                     s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_late,
                     (unsigned)s->st_txq_full, (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
                     (unsigned)s->st_send_fail, s->st_last_errno, (unsigned)s->st_rtx_req,
                     (unsigned)(s->st_rtx_pkts + s->st_rtx_miss), (unsigned)s->st_rtx_sent,
-                    (unsigned)s->st_rtx_fail, (unsigned)s->st_rtx_miss,
+                    (unsigned)s->st_rtx_fail, (unsigned)s->st_rtx_miss, (unsigned)s->st_rtx_not_kept,
                     (unsigned)s->st_sync_fail, (unsigned)s->st_timing_fail,
                     (unsigned)(s->st_max_stall_us / 1000), (unsigned)s->st_timing_req,
                     (unsigned)s->st_fb_sent, (unsigned)s->st_fb_answered,
@@ -1204,7 +1243,7 @@ static void periodic(ap_sender_t *s, int64_t now)
             s->st_txq_max = s->txq_len;
             s->st_send_fail = 0;
             s->st_rtx_req = s->st_rtx_pkts = s->st_rtx_miss = 0;
-            s->st_rtx_sent = s->st_rtx_fail = 0;
+            s->st_rtx_sent = s->st_rtx_fail = s->st_rtx_not_kept = 0;
             s->st_sync_fail = s->st_timing_fail = 0;
             s->st_max_stall_us = 0;
             s->st_last_errno = 0;

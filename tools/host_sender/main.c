@@ -93,6 +93,8 @@ static const audio_io_t FWD_IO = {fwd_read, fwd_seek, fwd_tell, fwd_close};
 
 /* Experiments compiled into ap_send (AP_SENDER_PROBE, airplay_sender.c). */
 extern int ap_probe_withhold_every;
+extern int ap_probe_max_back;
+extern int ap_probe_withhold_reply;
 void ap_probe_report_all(void);
 
 int main(int argc, char **argv)
@@ -170,9 +172,13 @@ int main(int argc, char **argv)
     /* AP_LEAD_MS=<ms>: lead; AP_LATENCY=<min>,<max>: SETUP latencyMin/Max
      * in frames; AP_HOLD=<at_s>,<dur_s>: refuse every UDP send for dur_s
      * seconds from at_s into the stream (a Wi-Fi stall); AP_WITHHOLD=<n>:
-     * never send one packet in n and log when the receiver asks for it. */
+     * never send one packet in n and log when the receiver asks for it
+     * (AP_WITHHOLD_REPLY=1: answer those requests "not kept");
+     * AP_MAX_BACK=<n>: treat packets more than n back as no longer kept. */
     if (getenv("AP_LEAD_MS")) cfg.lead_ms = atoi(getenv("AP_LEAD_MS"));
     if (getenv("AP_LATENCY")) sscanf(getenv("AP_LATENCY"), "%d,%d", &cfg.latency_min, &cfg.latency_max);
+    if (getenv("AP_WITHHOLD_REPLY")) ap_probe_withhold_reply = atoi(getenv("AP_WITHHOLD_REPLY"));
+    if (getenv("AP_MAX_BACK")) ap_probe_max_back = atoi(getenv("AP_MAX_BACK"));
     if (getenv("AP_WITHHOLD")) ap_probe_withhold_every = atoi(getenv("AP_WITHHOLD"));
     double hold_at = -1, hold_dur = 0;
     if (getenv("AP_HOLD")) sscanf(getenv("AP_HOLD"), "%lf,%lf", &hold_at, &hold_dur);
