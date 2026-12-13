@@ -226,7 +226,7 @@ struct SniffTx {
 };
 static struct {
     uint8_t bssid[6], self[6];
-    volatile uint32_t beacons, from_ap, to_or_from_us, others, ctrl, bytes_others;
+    volatile uint32_t beacons, from_ap, to_us, others, ctrl, bytes_others;
     volatile uint32_t group, group_bytes; // broadcast/multicast the AP relays
     SniffTx top[12], gtop[12];
     portMUX_TYPE mux;
@@ -246,6 +246,9 @@ static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type)
     const uint8_t *a1 = f + 4, *a2 = f + 10, *a3 = f + 16;
     if (type == WIFI_PKT_MGMT && (f[0] >> 4) == 8 && memcmp(a3, s_sniff.bssid, 6) == 0) {
         s_sniff.beacons++;
+    }
+    if (memcmp(a1, s_sniff.self, 6) == 0) {
+        s_sniff.to_us++; // our own sends are not heard, so only what comes to us
     }
     if (memcmp(a2, s_sniff.bssid, 6) == 0) {
         s_sniff.from_ap++;
@@ -275,9 +278,7 @@ static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type)
             }
             portEXIT_CRITICAL(&s_sniff.mux);
         }
-    } else if (memcmp(a2, s_sniff.self, 6) == 0 || memcmp(a1, s_sniff.self, 6) == 0) {
-        s_sniff.to_or_from_us++;
-    } else {
+    } else if (memcmp(a1, s_sniff.self, 6) != 0) {
         s_sniff.others++;
         s_sniff.bytes_others += pkt->rx_ctrl.sig_len;
         portENTER_CRITICAL(&s_sniff.mux);
@@ -333,9 +334,9 @@ static void cmd_sniff(int secs)
         s_sniff.group = s_sniff.group_bytes = 0;
         memcpy(gtop, s_sniff.gtop, sizeof(gtop));
         memset(s_sniff.gtop, 0, sizeof(s_sniff.gtop));
-        uint32_t b = s_sniff.beacons, fa = s_sniff.from_ap, us = s_sniff.to_or_from_us,
+        uint32_t b = s_sniff.beacons, fa = s_sniff.from_ap, us = s_sniff.to_us,
                  ot = s_sniff.others, ct = s_sniff.ctrl, ob = s_sniff.bytes_others;
-        s_sniff.beacons = s_sniff.from_ap = s_sniff.to_or_from_us = 0;
+        s_sniff.beacons = s_sniff.from_ap = s_sniff.to_us = 0;
         s_sniff.others = s_sniff.ctrl = s_sniff.bytes_others = 0;
         memcpy(top, s_sniff.top, sizeof(top));
         memset(s_sniff.top, 0, sizeof(s_sniff.top));
