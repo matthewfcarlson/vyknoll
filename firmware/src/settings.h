@@ -21,6 +21,11 @@ std::string settings_rooms_joined();
 int settings_volume();
 void settings_set_volume(int pct);
 
+// ALAC instead of PCM to the speakers (console "alac on|off"). Until it is
+// first set, menuconfig's VYKNOLL_ALAC (off by default).
+bool settings_alac();
+void settings_set_alac(bool on);
+
 // Quiet mode: seconds without music or touches before the screen goes
 // dark (0 = never). Default 60.
 int settings_quiet_seconds();

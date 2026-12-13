@@ -166,6 +166,7 @@ extern "C" void app_main(void)
     }
     wifi_start();
     receivers_init();
+    player_set_alac(settings_alac());
     player_start();
     // The UI comes up before Wi-Fi has an address, so the screen is never
     // left on the blank startup screen.

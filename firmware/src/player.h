@@ -57,5 +57,12 @@ void player_set_volume(int pct);
 void player_set_alac(bool on);
 bool player_alac();
 
+// How far ahead of playback audio is sent, in ms (500-10000). Starts as
+// menuconfig's VYKNOLL_LEAD_MS; a change applies from the next play (kept
+// sessions reconnect). Longer rides out longer Wi-Fi stalls; start, skip
+// and pause each take one lead before sound.
+void player_set_lead_ms(int ms);
+int player_lead_ms();
+
 PlayerStatus player_status();
 const char *player_state_name(PlayerState s);

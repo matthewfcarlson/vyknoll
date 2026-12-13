@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "settings";
 static const char *NS = "vyknoll";
@@ -70,8 +71,8 @@ void settings_init()
         }
         pos = eol + 1;
     }
-    ESP_LOGI(TAG, "room \"%s\", volume %d, %u tags", settings_room().c_str(), settings_volume(),
-             (unsigned)s_tags.size());
+    ESP_LOGI(TAG, "room \"%s\", volume %d, ALAC %s, %u tags", settings_room().c_str(),
+             settings_volume(), settings_alac() ? "on" : "off", (unsigned)s_tags.size());
 }
 
 // Stored under "room" as names separated by newlines (one name is the old
@@ -142,6 +143,31 @@ void settings_set_volume(int pct)
     nvs_handle_t h;
     if (nvs_open(NS, NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_i32(h, "volume", pct);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+bool settings_alac()
+{
+    nvs_handle_t h;
+#ifdef CONFIG_VYKNOLL_ALAC
+    uint8_t v = 1;
+#else
+    uint8_t v = 0;
+#endif
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "alac", &v);
+        nvs_close(h);
+    }
+    return v != 0;
+}
+
+void settings_set_alac(bool on)
+{
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "alac", on ? 1 : 0);
         nvs_commit(h);
         nvs_close(h);
     }

@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "airplay_sender.h"
+#include "ap_platform.h"
 #include "audio_file.h"
 #include "srp_client.h"
 
@@ -90,6 +91,10 @@ static void fwd_close(void *c)
 }
 static const audio_io_t FWD_IO = {fwd_read, fwd_seek, fwd_tell, fwd_close};
 
+/* Experiments compiled into ap_send (AP_SENDER_PROBE, airplay_sender.c). */
+extern int ap_probe_withhold_every;
+void ap_probe_report_all(void);
+
 int main(int argc, char **argv)
 {
     if (getenv("AP_DEBUG")) ap_host_debug = 1;
@@ -162,6 +167,15 @@ int main(int argc, char **argv)
             alac ? "ALAC" : "PCM", argc > 4 ? argv[4] : "440 Hz tone");
     ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = "02:56:59:48:4F:53", /* not the boards' */
                               .alac = alac};
+    /* AP_LEAD_MS=<ms>: lead; AP_LATENCY=<min>,<max>: SETUP latencyMin/Max
+     * in frames; AP_HOLD=<at_s>,<dur_s>: refuse every UDP send for dur_s
+     * seconds from at_s into the stream (a Wi-Fi stall); AP_WITHHOLD=<n>:
+     * never send one packet in n and log when the receiver asks for it. */
+    if (getenv("AP_LEAD_MS")) cfg.lead_ms = atoi(getenv("AP_LEAD_MS"));
+    if (getenv("AP_LATENCY")) sscanf(getenv("AP_LATENCY"), "%d,%d", &cfg.latency_min, &cfg.latency_max);
+    if (getenv("AP_WITHHOLD")) ap_probe_withhold_every = atoi(getenv("AP_WITHHOLD"));
+    double hold_at = -1, hold_dur = 0;
+    if (getenv("AP_HOLD")) sscanf(getenv("AP_HOLD"), "%lf,%lf", &hold_at, &hold_dur);
     enum { MAX_RX = 8 };
     ap_sender_t *group[MAX_RX] = {0};
     char *ips[MAX_RX];
@@ -196,6 +210,9 @@ int main(int argc, char **argv)
         }
     }
 
+    int64_t t_start = ap_now_us();
+    fprintf(stderr, "stream starts; lead %d ms: sound expected at +%d ms\n",
+            ap_sender_lead_ms(group[0]), ap_sender_lead_ms(group[0]));
     int16_t buf[352 * 2];
     long total = (long)(seconds * 44100);
     double phase = 0;
@@ -214,6 +231,11 @@ int main(int argc, char **argv)
                 fprintf(stderr, "join %s failed\n", ips[members]);
             }
             members++;
+        }
+        if (hold_at >= 0 && done >= (long)(hold_at * 44100)) {
+            fprintf(stderr, "refusing sends for %.1f s\n", hold_dur);
+            ap_sender_stall((int)(hold_dur * 1000));
+            hold_at = -1;
         }
         if (af) {
             size_t got = audio_file_read(af, buf, 352);
@@ -238,7 +260,9 @@ int main(int argc, char **argv)
     }
     if (af) audio_file_close(af);
     int live = ap_group_drain(group, members);
-    fprintf(stderr, "%d of %zu receivers still connected\n", live, members);
+    fprintf(stderr, "%d of %zu receivers still connected after %.1f s\n", live, members,
+            (double)(ap_now_us() - t_start) / 1e6);
+    ap_probe_report_all();
     for (size_t i = 0; i < members; i++) {
         ap_sender_destroy(group[i]);
     }

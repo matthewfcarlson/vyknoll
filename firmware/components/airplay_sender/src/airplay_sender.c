@@ -27,10 +27,14 @@ static const char *TAG = "ap_sender";
 #define USER_AGENT_RTSP "AirPlay/550.10"
 #define TRANSIENT_PIN "3939"
 
-/* How far ahead of playback audio is sent: 2.5 s. The slack absorbs Wi-Fi
- * congestion (on the board the transmit queue backs up for a second or
- * two now and then on a busy 2.4 GHz channel) at the cost of a later start. */
-#define LATENCY_FRAMES (22050 + 2 * AP_SENDER_SAMPLE_RATE)
+/* How far ahead of playback audio is sent (the lead): 2.5 s unless the
+ * config says otherwise. The slack absorbs Wi-Fi congestion (on the board
+ * the transmit queue backs up for a second or two now and then on a busy
+ * 2.4 GHz channel) at the cost of a later start. */
+#define LEAD_FRAMES(ms) ((uint32_t)((uint64_t)(ms) * AP_SENDER_SAMPLE_RATE / 1000))
+#define DEFAULT_LEAD_FRAMES LEAD_FRAMES(AP_SENDER_LEAD_MS)
+#define LEAD_MS_MIN 500
+#define LEAD_MS_MAX 10000
 #define PCM_BYTES (AP_SENDER_FRAMES_PER_PACKET * 4)
 /* A verbatim ALAC frame: 23 header bits, the samples, a 3-bit end tag,
  * padded to a byte (see alac_verbatim). */
@@ -39,18 +43,21 @@ static const char *TAG = "ap_sender";
 #define RTP_HEADER 12
 #define PACKET_BYTES (RTP_HEADER + PAYLOAD_MAX + 16 + 8)
 
-#ifndef AP_SENDER_BACKLOG
-#define AP_SENDER_BACKLOG 320 /* packets kept for resends: 2.5 s */
-#endif
+/* Packets kept for resends: the lead's worth plus half a second. A HomePod
+ * asks for a missing packet until a little after it plays (lead + 0.15 to
+ * 0.3 s, ap_send AP_WITHHOLD). Indexed by a running packet count, not by
+ * sequence number, so the 16-bit wrap does not shorten it. */
+#define BACKLOG_EXTRA 64
 
 /* Packets waiting for room in the Wi-Fi transmit queue (see flush_tx). They
- * are backlog entries, so the queue is only a count. 128 packets is 1 s of
- * audio; past that the oldest is dropped (the receiver asks for it again).
- * It must stay well under the backlog, which is only 256 packets deep where
- * the 16-bit sequence number wraps. */
+ * are backlog entries, so the queue is only a count. At the default 2.5 s
+ * lead it holds 128 packets, 1 s of audio; every packet of lead beyond
+ * that adds one, so the queue is always the lead less about 1.5 s. Past
+ * that the oldest is dropped (the receiver asks for it again). */
 #ifndef AP_SENDER_TXQ
 #define AP_SENDER_TXQ 128
 #endif
+#define TXQ_MIN 32
 /* Resend requests waiting to go out, by sequence number. */
 #define RTXQ_CAP 128
 
@@ -193,6 +200,10 @@ struct ap_sender {
     int64_t silent_clear_us;  /* the part of it that was not congested */
     int64_t last_heard_us;    /* last packet of any kind from the receiver */
     bool alac;                /* send ALAC, not PCM */
+    uint32_t lead_cfg;        /* lead asked for in the config, frames */
+    uint32_t lead;            /* lead of the current stream, frames */
+    uint32_t txq_cap;         /* transmit queue limit, packets */
+    uint32_t latency_min, latency_max; /* for the stream SETUP */
 
     /* Transmit queue. The send path never waits for the Wi-Fi driver: a
      * packet it refuses (ENOMEM and friends: its queue is full) stays queued
@@ -229,6 +240,8 @@ struct ap_sender {
     size_t pending_frames;
 
     backlog_entry_t *backlog;
+    uint32_t backlog_n;  /* entries */
+    uint32_t pkt_count;  /* packets made in this stream: indexes the backlog */
     uint8_t resp_buf[RESP_CAP];
     uint8_t event_buf[4096];
 };
@@ -257,7 +270,7 @@ static uint64_t ts2ntp(uint64_t ts, uint32_t rate)
 
 static uint32_t rtptime(const ap_sender_t *s)
 {
-    return (uint32_t)(s->head_ts - s->start_ts + LATENCY_FRAMES);
+    return (uint32_t)(s->head_ts - s->start_ts + s->lead);
 }
 
 static void put_be16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
@@ -293,9 +306,31 @@ static int udp_bind(uint16_t *port_out)
 #define MSG_DONTWAIT 0
 #endif
 
+/* A test stall (ap_sender_stall): every UDP send is refused until then. */
+static volatile uint32_t s_stall_until_ms;
+static volatile bool s_stall_on;
+
+void ap_sender_stall(int ms)
+{
+    s_stall_until_ms = now_ms() + (uint32_t)ms;
+    s_stall_on = ms > 0;
+}
+
+static bool stalled(void)
+{
+    if (s_stall_on && (int32_t)(s_stall_until_ms - now_ms()) > 0) {
+        return true;
+    }
+    s_stall_on = false;
+    return false;
+}
+
 /* One attempt, never waits: 0, or the errno. */
 static int udp_send(int fd, const struct sockaddr_in *addr, const void *data, size_t len)
 {
+    if (stalled()) {
+        return ENOMEM; /* as the Wi-Fi driver's full queue */
+    }
     if (AP_SENDTO(fd, data, len, MSG_DONTWAIT, (const struct sockaddr *)addr, sizeof(*addr)) >= 0) {
         return 0;
     }
@@ -534,6 +569,17 @@ static int request_(ap_sender_t *s, const char *method, const char *uri, const c
             continue;
         }
         AP_LOGD(TAG, "< %s (%u bytes)", msg.start_line, (unsigned)msg.body_len);
+#ifndef ESP_PLATFORM
+        if (getenv("AP_DUMP") && msg.body_len) {
+            char path[256];
+            snprintf(path, sizeof(path), "%s/resp_%d.bin", getenv("AP_DUMP"), cseq);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                fwrite(msg.body, 1, msg.body_len, f);
+                fclose(f);
+            }
+        }
+#endif
         if (resp) {
             resp->status = msg.status;
             resp->body = msg.body;
@@ -767,8 +813,8 @@ static int setup_stream(ap_sender_t *s)
     bplist_dict_put(&w, &st, "controlPort", bplist_add_int(&w, s->control_port));
     bplist_dict_put(&w, &st, "ct", bplist_add_int(&w, s->alac ? 2 : 1));
     bplist_dict_put(&w, &st, "isMedia", bplist_add_bool(&w, true));
-    bplist_dict_put(&w, &st, "latencyMax", bplist_add_int(&w, 88200));
-    bplist_dict_put(&w, &st, "latencyMin", bplist_add_int(&w, 11025));
+    bplist_dict_put(&w, &st, "latencyMax", bplist_add_int(&w, s->latency_max));
+    bplist_dict_put(&w, &st, "latencyMin", bplist_add_int(&w, s->latency_min));
     bplist_dict_put(&w, &st, "shk", bplist_add_data(&w, s->shk, sizeof(s->shk)));
     bplist_dict_put(&w, &st, "spf", bplist_add_int(&w, AP_SENDER_FRAMES_PER_PACKET));
     bplist_dict_put(&w, &st, "sr", bplist_add_int(&w, AP_SENDER_SAMPLE_RATE));
@@ -840,11 +886,95 @@ static void handle_timing(ap_sender_t *s)
     }
 }
 
+/* The backlog slot of seq, made `back` packets ago (1: the latest), or
+ * NULL if that is further back than the backlog goes. */
+static backlog_entry_t *backlog_slot(ap_sender_t *s, uint16_t seq)
+{
+    uint32_t back = (uint16_t)(s->rtpseq - seq);
+    if (back == 0 || back > s->backlog_n || back > s->pkt_count) {
+        return NULL;
+    }
+    return &s->backlog[(s->pkt_count - back) % s->backlog_n];
+}
+
 static backlog_entry_t *backlog_get(ap_sender_t *s, uint16_t seq)
 {
-    backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
-    return e->valid && e->seq == seq ? e : NULL;
+    backlog_entry_t *e = backlog_slot(s, seq);
+    return e && e->valid && e->seq == seq ? e : NULL;
 }
+
+#ifdef AP_SENDER_PROBE
+/* Host-only experiment (ap_send AP_WITHHOLD, see tools/host_sender/main.c):
+ * one packet in every `every` is never sent and its resends are refused;
+ * each request for it is logged with its age. A receiver asks for a
+ * missing packet until shortly before it plays, so the age of the last
+ * request shows how far ahead the receiver really holds audio (it should
+ * grow with the lead). */
+int ap_probe_withhold_every;
+
+typedef struct {
+    ap_sender_t *s;
+    uint16_t seq;
+    int64_t made_us, first_us, last_us;
+    int asks;
+} probe_t;
+static probe_t s_probes[8];
+static unsigned s_probe_next;
+
+static void probe_report(const probe_t *p)
+{
+    if (!p->s) {
+        return;
+    }
+    if (p->asks) {
+        AP_LOGI(TAG, "probe %s seq %u: %d requests, first %lld ms, last %lld ms after it was made "
+                     "(lead %u ms)",
+                p->s->remote_ip, p->seq, p->asks, (long long)((p->first_us - p->made_us) / 1000),
+                (long long)((p->last_us - p->made_us) / 1000), (unsigned)ap_sender_lead_ms(p->s));
+    } else {
+        AP_LOGI(TAG, "probe %s seq %u: never requested", p->s->remote_ip, p->seq);
+    }
+}
+
+static bool probe_withhold(ap_sender_t *s, backlog_entry_t *e)
+{
+    int every = ap_probe_withhold_every;
+    if (every <= 0 || s->txq_len || s->pkt_count % (uint32_t)every != (uint32_t)every / 2) {
+        return false;
+    }
+    probe_t *p = &s_probes[s_probe_next++ % 8];
+    probe_report(p);
+    *p = (probe_t){.s = s, .seq = e->seq, .made_us = ap_now_us()};
+    e->valid = false;
+    return true;
+}
+
+static bool probe_asked(ap_sender_t *s, uint16_t seq)
+{
+    for (int i = 0; i < 8; i++) {
+        probe_t *p = &s_probes[i];
+        if (p->s == s && p->seq == seq) {
+            p->last_us = ap_now_us();
+            if (!p->asks++) {
+                p->first_us = p->last_us;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Logs the probes still open (call before destroying the senders). */
+void ap_probe_report_all(void)
+{
+    for (int i = 0; i < 8; i++) {
+        probe_report(&s_probes[(s_probe_next + i) % 8]);
+        s_probes[(s_probe_next + i) % 8].s = NULL;
+    }
+}
+
+int ap_sender_lead_ms(const ap_sender_t *s);
+#endif
 
 /* Sends what is queued, oldest first: resends (they are due sooner), then
  * audio in order. Stops at the first send refused for a full Wi-Fi queue
@@ -928,10 +1058,15 @@ static void handle_control(ap_sender_t *s)
     for (uint16_t i = 0; i < count && i < 64; i++) {
         uint16_t seq = (uint16_t)(lost + i);
         if (!backlog_get(s, seq)) {
+#ifdef AP_SENDER_PROBE
+            if (probe_asked(s, seq)) {
+                continue; /* withheld on purpose */
+            }
+#endif
             if (s->st_rtx_miss == 0) {
-                backlog_entry_t *e = &s->backlog[seq % AP_SENDER_BACKLOG];
-                AP_LOGI(TAG, "%s: resend of %u (+%u) not kept: slot has %u (valid %d), now at %u",
-                        s->remote_ip, lost, count, e->seq, e->valid, s->rtpseq);
+                AP_LOGI(TAG, "%s: resend of %u (+%u) not kept: %u packets back, backlog %u",
+                        s->remote_ip, lost, count, (unsigned)(uint16_t)(s->rtpseq - seq),
+                        (unsigned)s->backlog_n);
             }
             s->st_rtx_miss++;
             continue;
@@ -1024,7 +1159,7 @@ static int send_sync(ap_sender_t *s)
     pkt[0] = s->first_sync ? 0x90 : 0x80;
     pkt[1] = 0xD4;
     put_be16(pkt + 2, 0x0007);
-    put_be32(pkt + 4, now - LATENCY_FRAMES);
+    put_be32(pkt + 4, now - s->lead);
     put_be32(pkt + 8, (uint32_t)(ntp >> 32));
     put_be32(pkt + 12, (uint32_t)ntp);
     put_be32(pkt + 16, now);
@@ -1051,7 +1186,7 @@ static void periodic(ap_sender_t *s, int64_t now)
                     "%u failed (errno %d); resends: %u requests, %u packets, %u sent, "
                     "%u failed, %u too old; sync fail %u, timing fail %u; max stall %u ms; "
                     "timing requests %u; keep-alives %u sent, %u answered, "
-                    "longest without an answer %u ms",
+                    "longest without an answer %u ms; lead %u ms, queue cap %u",
                     s->remote_ip, (unsigned)s->st_sent, (unsigned)s->st_late,
                     (unsigned)s->st_txq_full, (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop,
                     (unsigned)s->st_send_fail, s->st_last_errno, (unsigned)s->st_rtx_req,
@@ -1060,7 +1195,9 @@ static void periodic(ap_sender_t *s, int64_t now)
                     (unsigned)s->st_sync_fail, (unsigned)s->st_timing_fail,
                     (unsigned)(s->st_max_stall_us / 1000), (unsigned)s->st_timing_req,
                     (unsigned)s->st_fb_sent, (unsigned)s->st_fb_answered,
-                    (unsigned)(s->st_max_silent_us / 1000));
+                    (unsigned)(s->st_max_silent_us / 1000),
+                    (unsigned)((uint64_t)s->lead * 1000 / AP_SENDER_SAMPLE_RATE),
+                    (unsigned)s->txq_cap);
             s->st_timing_req = s->st_fb_sent = s->st_fb_answered = 0;
             s->st_max_silent_us = s->silent_us;
             s->st_sent = s->st_late = s->st_txq_full = s->st_txq_drop = 0;
@@ -1401,7 +1538,8 @@ static int send_packet(ap_sender_t *s, const uint8_t *payload, size_t plen)
 
     /* Into the backlog, then out through the transmit queue: the stream
      * clock moves on whether or not the Wi-Fi driver took the packet yet. */
-    backlog_entry_t *e = &s->backlog[s->rtpseq % AP_SENDER_BACKLOG];
+    backlog_entry_t *e = &s->backlog[s->pkt_count % s->backlog_n];
+    s->pkt_count++;
     e->seq = s->rtpseq;
     e->valid = true;
     e->len = (uint16_t)len;
@@ -1413,9 +1551,14 @@ static int send_packet(ap_sender_t *s, const uint8_t *payload, size_t plen)
     s->frames_sent += AP_SENDER_FRAMES_PER_PACKET;
     s->st_sent++;
 
+#ifdef AP_SENDER_PROBE
+    if (probe_withhold(s, e)) {
+        return 0;
+    }
+#endif
     bool was_empty = s->txq_len == 0;
-    if (++s->txq_len > AP_SENDER_TXQ) {
-        s->txq_len = AP_SENDER_TXQ; /* the oldest is dropped */
+    if (++s->txq_len > s->txq_cap) {
+        s->txq_len = (uint16_t)s->txq_cap; /* the oldest is dropped */
         s->st_txq_drop++;
     }
     unsigned out = flush_tx(s);
@@ -1467,7 +1610,7 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
      * sends never wait for it (packets queue, see flush_tx), so only the
      * caller can fall behind. */
     int64_t behind = ap_now_us() - due;
-    const int64_t max_behind = (int64_t)LATENCY_FRAMES * 1000000 / AP_SENDER_SAMPLE_RATE - 300000;
+    const int64_t max_behind = (int64_t)l->lead * 1000000 / AP_SENDER_SAMPLE_RATE - 300000;
     if (behind > max_behind) {
         uint64_t skip = (uint64_t)(behind - 200000) * AP_SENDER_SAMPLE_RATE / 1000000;
         skip -= skip % AP_SENDER_FRAMES_PER_PACKET;
@@ -1487,17 +1630,17 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
      * things up (typically while catching up after a stall). Making more
      * packets would only drop the oldest, which are due soonest, so wait for
      * room, serving the sockets. Bounded so the oldest queued packet is
-     * still ahead of playout (2.5 s lead - 1 s of queue - 0.3 s: 1.2 s
-     * behind at most), which is also well short of the clock skip. Past
+     * still ahead of playout (lead - queue - 0.3 s: 1.2 s behind at most,
+     * whatever the lead), which is also well short of the clock skip. Past
      * that, or if only some members are full, packets are made on time and
      * a full queue drops its oldest (the receiver asks for it again). */
-    const int64_t max_hold = (int64_t)(LATENCY_FRAMES - AP_SENDER_TXQ * AP_SENDER_FRAMES_PER_PACKET) *
+    const int64_t max_hold = ((int64_t)l->lead - (int64_t)l->txq_cap * AP_SENDER_FRAMES_PER_PACKET) *
                                  1000000 / AP_SENDER_SAMPLE_RATE -
                              300000;
     for (;;) {
         bool all_full = true;
         for (size_t i = 0; i < n && all_full; i++) {
-            if (ss[i] && ss[i]->connected && ss[i]->txq_len < AP_SENDER_TXQ) {
+            if (ss[i] && ss[i]->connected && ss[i]->txq_len < ss[i]->txq_cap) {
                 all_full = false;
             }
         }
@@ -1537,17 +1680,49 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
 
 /* ---------------------------------------------------------------- API */
 
+/* Sets the lead of the next stream: the queue limit follows it and the
+ * backlog is resized to cover it (emptied either way). 0, or -1 if there
+ * was no memory for the backlog (the old one is kept). */
+static int set_lead(ap_sender_t *s, uint32_t lead)
+{
+    uint32_t lead_pk = lead / AP_SENDER_FRAMES_PER_PACKET;
+    uint32_t n = lead_pk + BACKLOG_EXTRA;
+    if (n != s->backlog_n || !s->backlog) {
+        backlog_entry_t *b = calloc(n, sizeof(backlog_entry_t));
+        if (!b) {
+            AP_LOGE(TAG, "no memory for a %u-packet backlog (%u KB)", (unsigned)n,
+                    (unsigned)(n * sizeof(backlog_entry_t) / 1024));
+            return -1;
+        }
+        free(s->backlog);
+        s->backlog = b;
+        s->backlog_n = n;
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            s->backlog[i].valid = false;
+        }
+    }
+    int64_t cap = (int64_t)AP_SENDER_TXQ + lead_pk - DEFAULT_LEAD_FRAMES / AP_SENDER_FRAMES_PER_PACKET;
+    s->txq_cap = cap < TXQ_MIN ? TXQ_MIN : (uint32_t)cap;
+    s->lead = lead;
+    return 0;
+}
+
 ap_sender_t *ap_sender_create(const ap_sender_config_t *config)
 {
     ap_sender_t *s = calloc(1, sizeof(*s));
     if (!s) {
         return NULL;
     }
-    s->backlog = calloc(AP_SENDER_BACKLOG, sizeof(backlog_entry_t));
-    if (!s->backlog) {
+    int lead_ms = config && config->lead_ms ? config->lead_ms : AP_SENDER_LEAD_MS;
+    lead_ms = lead_ms < LEAD_MS_MIN ? LEAD_MS_MIN : lead_ms > LEAD_MS_MAX ? LEAD_MS_MAX : lead_ms;
+    s->lead_cfg = LEAD_FRAMES(lead_ms);
+    if (set_lead(s, s->lead_cfg) != 0) {
         free(s);
         return NULL;
     }
+    s->latency_min = config && config->latency_min > 0 ? (uint32_t)config->latency_min : 11025;
+    s->latency_max = config && config->latency_max > 0 ? (uint32_t)config->latency_max : 88200;
     snprintf(s->name, sizeof(s->name), "%s", config && config->name ? config->name : "Vyknoll");
     snprintf(s->device_id, sizeof(s->device_id), "%s",
              config && config->device_id ? config->device_id : "AA:BB:CC:DD:EE:FF");
@@ -1616,7 +1791,9 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
     }
     keepalive_reset(s);
     s->next_feedback_us = ap_now_us() + FEEDBACK_US;
-    AP_LOGI(TAG, "streaming session with %s established (%s)", ip, s->alac ? "ALAC" : "PCM");
+    AP_LOGI(TAG, "streaming session with %s established (%s, lead %u ms, latency %u-%u)", ip,
+            s->alac ? "ALAC" : "PCM", (unsigned)((uint64_t)s->lead * 1000 / AP_SENDER_SAMPLE_RATE),
+            (unsigned)s->latency_min, (unsigned)s->latency_max);
     return 0;
 
 fail:
@@ -1628,8 +1805,11 @@ fail:
  * stream plays at NTP time start_ts on every receiver given the same one.
  * The next packet sent carries sample `at` (0 for a fresh stream; a group's
  * current position for a receiver joining it), which the FLUSH announces. */
-static void reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at)
+static int reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t lead)
 {
+    if (set_lead(s, lead) != 0) {
+        return -1;
+    }
     uint16_t seq;
     ap_random(&seq, sizeof(seq));
     s->rtpseq = seq;
@@ -1644,17 +1824,21 @@ static void reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at)
     s->txq_len = 0; /* audio not sent yet belongs to the old stream */
     s->rtxq_len = 0;
     s->last_service_us = 0;
-    for (int i = 0; i < AP_SENDER_BACKLOG; i++) {
-        s->backlog[i].valid = false;
-    }
+    s->pkt_count = 0;
+    return 0;
 }
 
-static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
+/* lead: the group's (the first member's); members must agree on it, as
+ * it sets when each sample plays. */
+static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t lead)
 {
     if (!s->connected) {
         return -1;
     }
-    reset_stream(s, start_ts, at);
+    if (reset_stream(s, start_ts, at, lead) != 0) {
+        s->connected = false;
+        return -1;
+    }
     char hdr[128];
     snprintf(hdr, sizeof(hdr), "Range: npt=0-\r\nSession: 0\r\nRTP-Info: seq=%u;rtptime=%u\r\n",
              s->rtpseq, (unsigned)rtptime(s));
@@ -1668,14 +1852,15 @@ static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at)
 int ap_sender_flush(ap_sender_t *s)
 {
     /* Fresh RTP clock (pyatv StreamContext.reset). */
-    return flush_to(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0);
+    return flush_to(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0, s->lead_cfg);
 }
 
 int ap_group_flush(ap_sender_t *const *ss, size_t n)
 {
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    ap_sender_t *l = leader(ss, n);
     for (size_t i = 0; i < n; i++) {
-        if (ss[i] && ss[i]->connected && flush_to(ss[i], start, 0) != 0) {
+        if (ss[i] && ss[i]->connected && flush_to(ss[i], start, 0, l->lead_cfg) != 0) {
             drop_member(ss[i]);
         }
     }
@@ -1693,7 +1878,7 @@ int ap_group_join(ap_sender_t *const *ss, size_t n, ap_sender_t *joiner)
     }
     /* Same timeline as the leader, positioned at its current head: the
      * joiner's first packet carries the same timestamp as everyone's next. */
-    if (flush_to(joiner, l->start_ts, l->head_ts - l->start_ts) != 0) {
+    if (flush_to(joiner, l->start_ts, l->head_ts - l->start_ts, l->lead) != 0) {
         return -1;
     }
     joiner->frames_sent = l->frames_sent;
@@ -1821,7 +2006,7 @@ int ap_group_drain(ap_sender_t *const *ss, size_t n)
         ap_group_write(ss, n, silence, AP_SENDER_FRAMES_PER_PACKET - l->pending_frames) == 0) {
         return 0;
     }
-    for (uint32_t sent = 0; sent < LATENCY_FRAMES; sent += AP_SENDER_FRAMES_PER_PACKET) {
+    for (uint32_t sent = 0; sent < l->lead; sent += AP_SENDER_FRAMES_PER_PACKET) {
         if (ap_group_write(ss, n, silence, AP_SENDER_FRAMES_PER_PACKET) == 0) {
             return 0;
         }
@@ -1861,6 +2046,11 @@ int ap_sender_idle(ap_sender_t *s, int ms)
 int ap_sender_connected(const ap_sender_t *s)
 {
     return s && s->connected;
+}
+
+int ap_sender_lead_ms(const ap_sender_t *s)
+{
+    return (int)((uint64_t)s->lead * 1000 / AP_SENDER_SAMPLE_RATE);
 }
 
 const char *ap_sender_remote_ip(const ap_sender_t *s)

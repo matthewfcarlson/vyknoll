@@ -21,6 +21,8 @@ Reference checkouts used (paths in the scratchpad are temporary, so URLs and com
 
 ## 0. What Vyknoll does today
 
+(As of 2026-12-08. Since 2026-12-13 the lead, the queue cap and the backlog size are per session and configurable; see section 5.)
+
 All line numbers are in `firmware/components/airplay_sender/src/airplay_sender.c`.
 
 - **Lead.** `LATENCY_FRAMES = 22050 + 2*44100` = 110250 frames = 2.5 s (lines 28-31). Each packet's RTP time is `head_ts - start_ts + LATENCY_FRAMES` (`rtptime`, 169-172). The sync packet says that RTP time `now - LATENCY_FRAMES` plays at the NTP time of `head_ts` (`send_sync`, 812-823, flags 0x0007). A packet therefore plays one lead after we make it. Commit c81de75 (2026-12-06) raised the lead from 1.5 s, which is pyatv's value, to 2.5 s. The 2026-12-07 speaker tests in CLAUDE.md came after that commit: OfficePod and BedPod took 40 s streams with 0-11 resend requests. So **HomePods already play a lead above the `latencyMax` we declare** without a resend storm.
@@ -228,3 +230,64 @@ The steps are in order. Each is small.
 | C. Buffered AAC (type 103) | TCP data connection per room, AAC-LC encoder (esp_audio_codec, ~13%+ CPU), PTP master, `SETPEERS`, `SETRATEANCHORTIME`, `FLUSHBUFFERED`, group join rework | ~1500-2500 lines; 3-6 weeks | High: no open-source sender has shown a HomePod accepting it; PTP on Wi-Fi; lossy |
 
 Suggested order: step 1, step 2 and the ALAC acceptance test. Then A if the HomePod holds 4 s or more, and B if the stats show a sustained shortfall or if A is capped near 3 s. Keep C as a later project, to be started only with a proof of concept: one hand-built type-103 SETUP to OfficePod, to see whether it answers with an `audioBufferSize` at all. A rejection under NTP timing would not tell "needs PTP" apart from "refuses third-party senders"; that takes a PTP-timed attempt.
+
+## 5. Lead experiment (2026-12-13)
+
+The lead is now a setting: `ap_sender_config_t.lead_ms` (menuconfig `VYKNOLL_LEAD_MS`, default 2500; console `lead <ms>`, from the next play; `ap_send` `AP_LEAD_MS`). The transmit queue cap is 128 packets at 2.5 s and grows one for one with the lead (lead - ~1.5 s), so `max_hold` stays 1.2 s. The backlog is lead + 0.5 s of packets, indexed by a running packet count instead of `seq % N` (which fixes the wrap noted in section 0). latencyMin/Max in SETUP are config fields too (`AP_LATENCY`).
+
+### Does a HomePod take a longer lead?
+
+- **Host, OfficePod, volume 0, PCM tone, 25-30 s each.** Leads of 2.5, 4, 6, 8 and 10 s all set up, streamed to the end, had every keep-alive answered, and drew **zero resend requests** for packets we sent. If the HomePod dropped early packets it would ask for them; it did not, even at 10 s.
+- **The stream SETUP reply** (`AP_DUMP`) has `arrivalToRenderLatencyMs` 69 and no buffer size. Raising `latencyMax` to 264600 (6 s) changed nothing visible, so it stays 88200.
+- **Clamp check (withheld packet, `AP_WITHHOLD=625`).** One packet every 5 s is never sent and its resends are refused, and we log when OfficePod asks for it, relative to when it was made. It asks about every 100 ms from ~20 ms after the packet was made, and stops at:
+
+  | Lead | Last request after the packet was made |
+  |---|---|
+  | 2.5 s | 2.62-2.73 s |
+  | 4 s | 4.18-4.29 s |
+  | 6 s | 6.18-6.99 s (one 7.7 s) |
+  | 8 s | 5.9-12.2 s, erratic |
+  | 10 s | 10.1-13.1 s, erratic |
+
+  Up to 6 s the deadline tracks the lead + 0.15-0.3 s. So the HomePod plays our packets when we say, not ~2 s after arrival. Above 6 s it keeps asking past the deadline, so the signal is less clean. This is indirect: nothing was checked by ear.
+- **Hold test from the host (`AP_HOLD`).** A 2 s hold at a 2.5 s lead was clean. A 3 s hold at 2.5 s dropped 100 packets and drew 146 requests for packets past the backlog. 2.5 s at 4 s, and 3 s or 4.5 s at 6 s, dropped nothing and drew no late requests.
+
+### Board, OfficePod + FamilyPod, ALAC, volume 0
+
+Leads were changed with the console between runs, back to back, in rotation (12:09-13:00). Each run played the cached album for about 170 s with a skip in the middle, with `txlog on`. In stall runs, console `stall 3000` came 40 s in and `stall 4500` 40 s after the skip. `stall` refuses every AirPlay send, as the driver does in a stall. Per room, OfficePod / FamilyPod:
+
+| Lead (queue cap) | Run | 3 s stall: dropped | 4.5 s stall: dropped | Natural windows: full, queue max, dropped |
+|---|---|---|---|---|
+| 2.5 s (128) | s1 | 102 / 100 | 289 / 288 | 124-132, 36, 0 |
+| 2.5 s | s2 | 131 / 100 | 289 / 297 | 45-48, 8, 0 |
+| 2.5 s | s3 | 101 / 106 | 300 / 289 | 554-560, 112, 0 |
+| 4 s (316) | s1 | 0 / 11 | 288 / 222 | 812-815, 178, 0 |
+| 4 s | s2 | 13 / 1 | 100 / 109, then a request storm | up to 187, 0 |
+| 4 s | s3 | 8 / 0 | 100 / 106, then a request storm | 7-9, 4, 0 |
+| 4 s | s4 | 0 / 17 | 101 / 102 | 633-641, 65, 0 |
+| 4 s | s5 | 0 / 20 | 101 / 104, then a storm on FamilyPod | 216-218, 55, 0 |
+| 6 s (566) | s1 | 0 / 0 | 0 / 20 | 218-227, 35, 0 |
+| 6 s | s2 | 0 / 0 | 0 / 0 | 329-345, 71, 0 |
+| 6 s | s3 | 0 / 0 | 0 / 0 | 22-26, 7, 0 |
+
+Natural-only runs: 2.5 s had 120 full, queue max 12, 0 dropped (244 refused). 4 s had nothing refused. 6 s had 67-76 full, queue max 12, 0 dropped.
+
+- **Acceptance.** Every session set up at every lead, and no session was lost or restarted. Apart from the storms below, there were no "too old" requests. Keep-alives were answered. With the stalls, txlog showed 5,600-10,600 refused sends per run, at most about 850 a second.
+- **The bursts were mild during this window.** The morning's ~1000 refused/s for 2-3 s did not recur. No natural window dropped a packet at any lead. The deepest natural queue was 187 packets (1.5 s, at 4 s), which a 2.5 s lead's 128-packet cap would have overflowed. The synthetic stalls are the comparison that counts.
+- **Request storm (unresolved).** At 4 s, when a 4.5 s stall overran the queue (about 100 packets dropped), one or both HomePods in 3 of 5 runs asked for the lost packets about 100 times a second until the stream stopped (40 s), "1500-5300 packets back".
+  - It started just past the backlog (568-575 back, backlog 565): the HomePod learns of the gap only after those packets were due.
+  - Answering with silence under the same sequence numbers and timestamps (tried, then removed) did not stop it.
+  - It was not seen at 2.5 s (there the HomePod asked for nothing after a 4.5 s stall) or at 6 s (nothing was lost). MediaPod's "requests 6-11 s late" in CLAUDE.md is probably the same behaviour.
+  - It costs airtime: about 100 small frames a second inbound per room. A FLUSH (skip, stop) ends it.
+- **Memory.** The backlog is in PSRAM (allocations over 16 KB). Free PSRAM during two-room play: 4.14 MB at 2.5 s, 3.40-3.57 MB at 4 s, 2.65-2.85 MB at 6 s, against 5.58 MB idle. Internal RAM is unchanged by the lead: about 35 KB free while playing, with a minimum since boot of 4.8-14 KB, the lowest during connects. That minimum is low and predates this change.
+- **Start and skip latency.** From `album` to the first packet took 3.0-4.7 s at any lead: connecting two rooms takes 1.9-4 s, and the track opens in about 1 s. Sound comes one lead later: about 5.5-7 s at 2.5 s, 7-8.5 s at 4 s and 9-11 s at 6 s. Skip opens the next track in about 1 s, then waits one lead: about 3.5, 5 and 7 s. Resume after a pause waits one lead. These figures are derived from the logs, not timed by ear.
+
+### Recommendation
+
+- **4 s.** Under a 3 s stall it lost 0-20 packets per room against about 100 at 2.5 s, which covers the stalls seen so far (1-3 s). It adds 1.5 s to start and skip, and about 270 KB of PSRAM per room (6 rooms at 4 s still fit in 5.6 MB, just).
+- **6 s** rides out 4.5 s stalls with nothing lost and no storms, but skip becomes about 7 s and six rooms no longer fit.
+- The default stays 2.5 s until one listen at low volume confirms that a 4 s lead plays in sync and on time. The withheld-packet test says the HomePod honours the lead, but nothing has been heard.
+- Follow-ups:
+  - start at a short lead and fill to the target at 1.25-2x (section 1, risk 3), which removes the start and skip cost;
+  - a shared plaintext backlog per group, for the PSRAM;
+  - find what stops the request storm, or avoid losing packets in the first place.

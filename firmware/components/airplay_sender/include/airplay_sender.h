@@ -36,7 +36,21 @@ typedef struct {
      * RAM, allocated on first use) and falls back to an uncompressed ALAC
      * frame when compression would not save bytes. 0: PCM. */
     int alac;
+    /* How far ahead of playback audio is sent, in ms (0: AP_SENDER_LEAD_MS,
+     * 2500). A longer lead rides out longer Wi-Fi stalls, but start, skip
+     * and pause all wait one lead before sound. The resend backlog and the
+     * transmit queue grow with it: every second beyond 2.5 s adds a second
+     * of queue, and the backlog covers the lead (~1.45 KB per packet, 125
+     * packets/s: ~180 KB per second of lead, plus 90 KB, per receiver). A group plays
+     * at its first member's lead. */
+    int lead_ms;
+    /* latencyMin / latencyMax in the stream SETUP, in frames (0: 11025 and
+     * 88200, as pyatv sends). */
+    int latency_min;
+    int latency_max;
 } ap_sender_config_t;
+
+#define AP_SENDER_LEAD_MS 2500
 
 ap_sender_t *ap_sender_create(const ap_sender_config_t *config);
 void ap_sender_destroy(ap_sender_t *s);
@@ -81,6 +95,8 @@ void ap_sender_disconnect(ap_sender_t *s);
 
 /* 1 while the session is up. */
 int ap_sender_connected(const ap_sender_t *s);
+/* The lead this session sends at, in ms. */
+int ap_sender_lead_ms(const ap_sender_t *s);
 const char *ap_sender_remote_ip(const ap_sender_t *s);
 
 /* Groups: several receivers playing one stream in sync. Each member is a
@@ -108,6 +124,9 @@ int ap_group_drain(ap_sender_t *const *ss, size_t n);
 unsigned ap_sender_clock_skips(void);
 /* Sends refused by a full Wi-Fi transmit queue, all sessions, since boot. */
 uint32_t ap_sender_refused_total(void);
+/* Test: every UDP send (all sessions) is refused as if the Wi-Fi driver's
+ * queue were full, for ms from now (console "stall", ap_send AP_HOLD). */
+void ap_sender_stall(int ms);
 int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
 
 #ifdef __cplusplus

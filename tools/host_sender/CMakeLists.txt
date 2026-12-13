@@ -37,6 +37,8 @@ target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src
                            ${DECODE}/include ${DECODE}/third_party)
 target_compile_options(ap_send PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ap_send PRIVATE alac_enc mbedcrypto m)
+# Hold and withhold experiments (AP_HOLD, AP_WITHHOLD; see main.c).
+target_compile_definitions(ap_send PRIVATE AP_SENDER_PROBE)
 
 # Transmit queue and keep-alive test (fake ENOMEM bursts, loopback only). It
 # includes airplay_sender.c and ap_conn.c itself to reach the internals and

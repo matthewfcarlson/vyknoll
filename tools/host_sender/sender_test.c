@@ -324,8 +324,8 @@ static void bursts_test(void)
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
-    reset_stream(g[0], start, 0);
-    reset_stream(g[1], start, 0);
+    reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
+    reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     uint16_t first_a = g[0]->rtpseq;
 
     /* A burst on the shared Wi-Fi queue (both members, 300 ms: about 38
@@ -465,8 +465,8 @@ static void catchup_test(void)
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
-    reset_stream(g[0], start, 0);
-    reset_stream(g[1], start, 0);
+    reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
+    reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
     unsigned skips = ap_sender_clock_skips();
     s_t0 = ap_now_us();
@@ -520,7 +520,7 @@ static void saturated_test(void)
     rx_t rx = {0};
     ap_sender_t *s = member(&rx);
     ap_sender_t *g[1] = {s};
-    reset_stream(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0);
+    reset_stream(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0, DEFAULT_LEAD_FRAMES);
     static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
     unsigned skips = ap_sender_clock_skips();
     s_t0 = ap_now_us();
@@ -553,6 +553,57 @@ static void saturated_test(void)
     CHECK(took_ms < 3200 + 1300 + 300, "%lld ms: the hold is not bounded\n",(long long)took_ms);
     s_rate_fd = -1;
     free_member(s, &rx);
+}
+
+/* A longer lead (config lead_ms): the transmit queue grows with it, so a
+ * 3 s stall that overflows the 2.5 s lead's 1 s queue loses nothing at 6 s.
+ * The backlog covers the lead across the sequence number wrap. */
+static void lead_test(void)
+{
+    printf("-- lead\n");
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    const int leads[2] = {2500, 6000};
+    unsigned dropped[2];
+    for (int k = 0; k < 2; k++) {
+        s_nblocks = 0;
+        rx_t rx = {0};
+        ap_sender_t *s = member(&rx);
+        ap_sender_t *g[1] = {s};
+        CHECK(reset_stream(s, ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0, LEAD_FRAMES(leads[k])) == 0,
+              "no backlog for %d ms\n", leads[k]);
+        s->rtpseq = 65000; /* wraps during the run */
+        unsigned skips = ap_sender_clock_skips();
+        s_t0 = ap_now_us();
+        block(s->data_fd, 300, 3300);
+        const int packets = 560; /* 4.5 s */
+        for (int i = 0; i < packets; i++) {
+            if (ap_group_write(g, 1, silence, AP_SENDER_FRAMES_PER_PACKET) != 1) {
+                printf("FAIL: the member was dropped\n");
+                exit(1);
+            }
+            drain(&rx);
+        }
+        ap_group_idle(g, 1, 300);
+        drain(&rx);
+        dropped[k] = s->st_txq_drop;
+        printf("lead %d ms: queue cap %u, backlog %u, received %u, gaps %u, queue max %u, "
+               "dropped %u\n",
+               leads[k], (unsigned)s->txq_cap, (unsigned)s->backlog_n, rx.got, rx.gaps,
+               (unsigned)s->st_txq_max, (unsigned)s->st_txq_drop);
+        CHECK(ap_sender_clock_skips() == skips, "the stream clock was skipped\n");
+        CHECK(rx.gaps == s->st_txq_drop, "%u missing, %u counted dropped\n", rx.gaps,
+              (unsigned)s->st_txq_drop);
+        uint32_t back = s->backlog_n - BACKLOG_EXTRA;
+        back = back < s->pkt_count ? back : s->pkt_count;
+        CHECK(backlog_get(s, (uint16_t)(s->rtpseq - back)) != NULL,
+              "lead %d: packet %u back not kept\n", leads[k], (unsigned)back);
+        CHECK(backlog_get(s, (uint16_t)(s->rtpseq - s->backlog_n - 1)) == NULL,
+              "lead %d: a packet beyond the backlog is found\n", leads[k]);
+        free_member(s, &rx);
+    }
+    CHECK(dropped[0] > 0, "2.5 s lead: a 3 s stall dropped nothing (test too weak)\n");
+    CHECK(dropped[1] == 0, "6 s lead: %u dropped in a 3 s stall\n", dropped[1]);
+    s_nblocks = 0;
 }
 
 /* ------------------------------------------------------------ keep-alive */
@@ -684,7 +735,7 @@ static void keepalive_setup(ap_sender_t **g, rx_t *rx, rtsp_rx_t *rr, size_t n)
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     for (size_t i = 0; i < n; i++) {
         g[i] = member(&rx[i]);
-        reset_stream(g[i], start, 0);
+        reset_stream(g[i], start, 0, DEFAULT_LEAD_FRAMES);
         rtsp_member(g[i], &rr[i]);
     }
     s_t0 = ap_now_us();
@@ -940,8 +991,8 @@ static void alac_group_test(void)
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
     g[0]->alac = g[1]->alac = true;
     uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
-    reset_stream(g[0], start, 0);
-    reset_stream(g[1], start, 0);
+    reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
+    reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     uint16_t first[2] = {g[0]->rtpseq, g[1]->rtpseq};
 
     /* Two tones and a little noise, louder packet by packet (sizes vary);
@@ -1068,6 +1119,7 @@ int main(int argc, char **argv)
     bursts_test();
     catchup_test();
     saturated_test();
+    lead_test();
     wrap_test();
     if (!getenv("AP_TEST_QUICK")) {
         priority_test();

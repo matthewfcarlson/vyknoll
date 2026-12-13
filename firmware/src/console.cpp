@@ -394,7 +394,9 @@ static void run(int argc, char **argv)
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | date | bench <path|url> [alac] | sdtest [MB] | format yes\n"
-               "          alac [on|off] (ALAC instead of PCM, from the next play)\n"
+               "          alac [on|off] (ALAC instead of PCM, from the next play; saved)\n"
+               "          lead [ms] (how far ahead audio is sent, from the next play)\n"
+               "          stall <ms> (test: refuse AirPlay sends as a Wi-Fi stall does)\n"
                "wifi:     wifi [scan] | txlog [on|off] (refused sends per second) | sniff [s] (what the radio hears) | wifi bw 20|40 | udptest <ip> <port> [s] [pkt/s]\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
@@ -463,8 +465,17 @@ static void run(int argc, char **argv)
     } else if (strcmp(c, "alac") == 0) {
         if (argc >= 2) {
             player_set_alac(strcmp(argv[1], "on") == 0);
+            settings_set_alac(player_alac());
         }
-        printf("ALAC %s (from the next play)\n", player_alac() ? "on" : "off");
+        printf("ALAC %s (from the next play; saved)\n", player_alac() ? "on" : "off");
+    } else if (strcmp(c, "stall") == 0 && argc >= 2) {
+        ap_sender_stall(atoi(argv[1]));
+        printf("refusing AirPlay sends for %d ms\n", atoi(argv[1]));
+    } else if (strcmp(c, "lead") == 0) {
+        if (argc >= 2) {
+            player_set_lead_ms(atoi(argv[1]));
+        }
+        printf("lead %d ms (from the next play; until reboot)\n", player_lead_ms());
     } else if (strcmp(c, "sniff") == 0) {
         cmd_sniff(argc > 1 ? atoi(argv[1]) : 30);
     } else if (strcmp(c, "txlog") == 0) {

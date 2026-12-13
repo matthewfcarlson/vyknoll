@@ -40,8 +40,20 @@ config VYKNOLL_ALAC
         third fewer bytes on air with music, for an estimated 1 ms of CPU
         per 8 ms packet (once for all rooms; console "bench <file> alac"
         measures it) and 7 KB of internal RAM. HomePods take ALAC (it is
-        what OwnTone sends). The console's "alac on|off" changes this until
-        the next reboot, for rooms connected afterwards.
+        what OwnTone sends). This is the default until the console's
+        "alac on|off" is used: that setting is saved and survives reboots.
+
+config VYKNOLL_LEAD_MS
+    int "How far ahead of playback audio is sent (ms)"
+    default 2500
+    range 500 10000
+    help
+        The lead: audio goes out this far ahead of when it plays, so a Wi-Fi
+        stall shorter than about the lead less 1.5 s loses nothing. Start,
+        skip and pause each wait one lead before sound. Each room keeps the
+        lead's worth of packets for resends in PSRAM (about 180 KB per
+        second). HomePods were tested up to 10 s. The console's "lead <ms>"
+        changes it until the next reboot, from the next play.
 
 choice VYKNOLL_CACHE_FORMAT
     prompt "Format of tracks stored on the SD card"

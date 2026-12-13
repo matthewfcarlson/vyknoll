@@ -50,11 +50,14 @@ PlayerStatus s_status;
 
 // The rooms playing, as one AirPlay group: every member gets the same
 // packets on one shared timeline (airplay_sender's ap_group_* calls).
-constexpr size_t MAX_ROOMS = 6; // each session keeps ~370 KB of resend history
+// Each session keeps its lead's worth of resend history in PSRAM: about
+// 550 KB at 2.5 s, 820 KB at 4 s, 1.2 MB at 6 s (lead + 0.5 s of packets).
+constexpr size_t MAX_ROOMS = 6;
 struct Member {
     ap_sender_t *s;
     char name[64];
-    bool alac; // the format the session was set up with
+    bool alac;   // the format the session was set up with
+    int lead_ms; // and its lead
 };
 Member s_members[MAX_ROOMS];
 size_t s_member_count;
@@ -73,6 +76,7 @@ struct Pending {
     bool done;      // set by the connector task under s_lock
     bool cancelled; // set by the player: destroy the session when done
     bool alac;      // the format asked for (s_alac when the connection began)
+    int lead_ms;    // the lead asked for (s_lead_ms then)
 };
 std::vector<Pending *> s_pending;
 
@@ -420,12 +424,14 @@ static volatile bool s_alac = true;
 #else
 static volatile bool s_alac = false;
 #endif
+static volatile int s_lead_ms = CONFIG_VYKNOLL_LEAD_MS;
 
 // A new session with one room, or nullptr. A remembered address first (no
 // mDNS wait); if that fails, browse again: the receiver may have moved.
-ap_sender_t *connect_room(const char *room, bool alac)
+ap_sender_t *connect_room(const char *room, bool alac, int lead_ms)
 {
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = alac};
+    ap_sender_config_t cfg = {
+        .name = "Vyknoll", .device_id = device_id(), .alac = alac, .lead_ms = lead_ms};
     ap_sender_t *s = ap_sender_create(&cfg);
     if (!s) {
         return nullptr;
@@ -477,7 +483,7 @@ bool recently_failed(const std::string &room)
 void connector_task(void *arg)
 {
     auto *p = static_cast<Pending *>(arg);
-    ap_sender_t *s = connect_room(p->room, p->alac);
+    ap_sender_t *s = connect_room(p->room, p->alac, p->lead_ms);
     ESP_LOGD(TAG, "connector stack left: %u bytes", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
     xSemaphoreTake(s_lock, portMAX_DELAY);
     p->s = s;
@@ -550,6 +556,7 @@ void update_members()
         auto *p = new Pending();
         snprintf(p->room, sizeof(p->room), "%s", r.c_str());
         p->alac = s_alac;
+        p->lead_ms = s_lead_ms;
         if (xTaskCreatePinnedToCore(connector_task, "connect", CONNECTOR_STACK, p, 5, nullptr, 0) !=
             pdPASS) {
             ESP_LOGE(TAG, "no memory to connect to %s", p->room);
@@ -595,6 +602,7 @@ void poll_pending(bool joining)
             s_members[s_member_count].s = s;
             snprintf(s_members[s_member_count].name, sizeof(s_members[0].name), "%s", p->room);
             s_members[s_member_count].alac = p->alac;
+            s_members[s_member_count].lead_ms = p->lead_ms;
             s_member_count++;
             sync_group();
             if (joining) {
@@ -612,15 +620,16 @@ void poll_pending(bool joining)
 // Starts connecting the rooms (in parallel, background tasks).
 void connect_start(const char *receivers)
 {
-    // A session kept open from the last play may have the other format
-    // (console "alac on|off" since): reconnect it, so the switch applies.
+    // A session kept open from the last play may have the other format or
+    // another lead (console "alac", "lead" since): reconnect it, so the
+    // switch applies.
     for (size_t i = s_member_count; i-- > 0;) {
-        if (s_members[i].alac != s_alac) {
+        if (s_members[i].alac != s_alac || s_members[i].lead_ms != s_lead_ms) {
             remove_member(i);
         }
     }
     for (auto *p : s_pending) {
-        if (p->alac != s_alac) {
+        if (p->alac != s_alac || p->lead_ms != s_lead_ms) {
             p->cancelled = true;
         }
     }
@@ -1084,6 +1093,8 @@ void player_set_volume(int pct) { send({Cmd::Volume, pct, {}, {}, {}}); }
 
 void player_set_alac(bool on) { s_alac = on; }
 bool player_alac() { return s_alac; }
+void player_set_lead_ms(int ms) { s_lead_ms = ms < 500 ? 500 : ms > 10000 ? 10000 : ms; }
+int player_lead_ms() { return s_lead_ms; }
 
 PlayerStatus player_status()
 {
