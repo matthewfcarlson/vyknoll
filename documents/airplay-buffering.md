@@ -249,7 +249,9 @@ The lead is now a setting: `ap_sender_config_t.lead_ms` (menuconfig `VYKNOLL_LEA
   | 8 s | 5.9-12.2 s, erratic |
   | 10 s | 10.1-13.1 s, erratic |
 
-  Up to 6 s the deadline tracks the lead + 0.15-0.3 s. So the HomePod plays our packets when we say, not ~2 s after arrival. Above 6 s it keeps asking past the deadline, so the signal is less clean. This is indirect: nothing was checked by ear.
+  FamilyPod (same test, 25 s each) gave 2.60-2.72 s at 2.5 s, 4.21-4.30 s at 4 s and 6.7-8.2 s at 6 s. In both, the first probe of a stream stops early, about 1 s after sound starts.
+
+  Up to 4 s on both HomePods, and 6 s on OfficePod, the deadline tracks the lead + 0.15-0.3 s. So the HomePod plays our packets when we say, not ~2 s after arrival. Above 6 s it keeps asking past the deadline, so the signal is less clean. This is indirect: nothing was checked by ear.
 - **Hold test from the host (`AP_HOLD`).** A 2 s hold at a 2.5 s lead was clean. A 3 s hold at 2.5 s dropped 100 packets and drew 146 requests for packets past the backlog. 2.5 s at 4 s, and 3 s or 4.5 s at 6 s, dropped nothing and drew no late requests.
 
 ### Board, OfficePod + FamilyPod, ALAC, volume 0
@@ -270,23 +272,32 @@ Leads were changed with the console between runs, back to back, in rotation (12:
 | 6 s | s2 | 0 / 0 | 0 / 0 | 329-345, 71, 0 |
 | 6 s | s3 | 0 / 0 | 0 / 0 | 22-26, 7, 0 |
 
-Natural-only runs: 2.5 s had 120 full, queue max 12, 0 dropped (244 refused). 4 s had nothing refused. 6 s had 67-76 full, queue max 12, 0 dropped.
+Past the 6 s queue, two runs at 6 s used two 6.5 s stalls each. Each stall dropped 100-112 packets per room. In x1 there was no storm. In x2 OfficePod stormed after the first stall and FamilyPod after the second.
+
+Natural-only runs: 2.5 s had 120 full, queue max 12, 0 dropped (244 refused). 4 s had nothing refused at all in 168 s. 6 s had 67-76 full, queue max 12, 0 dropped. This natural-only rotation ran only once; the repeats are the stall runs. The synthetic stall refuses outbound UDP only. RTSP still goes out, and nothing inbound is affected.
+
+**Bursts against the clock.** Natural seconds with 10 or more refused sends were counted outside each stall and the 3 s after it. Uptime was mapped to wall clock from each run's start, to within about 1-2 s.
+- 19 of 38 bursts fell at :24-:29 or :52-:00, which is SSDP at :24/:54, landing 0-5 s late.
+- 4 fell at :09-:12, which is mDNS at :11.
+- 15 matched neither. That includes the biggest one: 12:26:49, 5 s long, 1728 refused.
 
 - **Acceptance.** Every session set up at every lead, and no session was lost or restarted. Apart from the storms below, there were no "too old" requests. Keep-alives were answered. With the stalls, txlog showed 5,600-10,600 refused sends per run, at most about 850 a second.
 - **The bursts were mild during this window.** The morning's ~1000 refused/s for 2-3 s did not recur. No natural window dropped a packet at any lead. The deepest natural queue was 187 packets (1.5 s, at 4 s), which a 2.5 s lead's 128-packet cap would have overflowed. The synthetic stalls are the comparison that counts.
-- **Request storm (unresolved).** At 4 s, when a 4.5 s stall overran the queue (about 100 packets dropped), one or both HomePods in 3 of 5 runs asked for the lost packets about 100 times a second until the stream stopped (40 s), "1500-5300 packets back".
+- **Request storm (unresolved).** When a stall overran the queue at 4 s (4.5 s stall, about 100 packets dropped, 3 of 5 runs) or at 6 s (6.5 s stall, 1 of 2 runs), one or both HomePods asked for the lost packets about 100 times a second, "1500-5300 packets back". It never ended by itself: each storm ran until the stream was stopped, up to 40 s.
   - It started just past the backlog (568-575 back, backlog 565): the HomePod learns of the gap only after those packets were due.
   - Answering with silence under the same sequence numbers and timestamps (tried, then removed) did not stop it.
-  - It was not seen at 2.5 s (there the HomePod asked for nothing after a 4.5 s stall) or at 6 s (nothing was lost). MediaPod's "requests 6-11 s late" in CLAUDE.md is probably the same behaviour.
+  - It was never seen at 2.5 s, although a 3 s stall there also lost about 100 packets (6 room-runs), and so did a 4.5 s stall (about 290). The lost packets there were asked for in time, or not at all. So the storm goes with a longer lead plus loss. The host run at 4 s with a 4.5 s hold lost 100 packets and did not storm. MediaPod's "requests 6-11 s late" in CLAUDE.md is probably the same behaviour.
   - It costs airtime: about 100 small frames a second inbound per room. A FLUSH (skip, stop) ends it.
 - **Memory.** The backlog is in PSRAM (allocations over 16 KB). Free PSRAM during two-room play: 4.14 MB at 2.5 s, 3.40-3.57 MB at 4 s, 2.65-2.85 MB at 6 s, against 5.58 MB idle. Internal RAM is unchanged by the lead: about 35 KB free while playing, with a minimum since boot of 4.8-14 KB, the lowest during connects. That minimum is low and predates this change.
 - **Start and skip latency.** From `album` to the first packet took 3.0-4.7 s at any lead: connecting two rooms takes 1.9-4 s, and the track opens in about 1 s. Sound comes one lead later: about 5.5-7 s at 2.5 s, 7-8.5 s at 4 s and 9-11 s at 6 s. Skip opens the next track in about 1 s, then waits one lead: about 3.5, 5 and 7 s. Resume after a pause waits one lead. These figures are derived from the logs, not timed by ear.
 
 ### Recommendation
 
-- **4 s.** Under a 3 s stall it lost 0-20 packets per room against about 100 at 2.5 s, which covers the stalls seen so far (1-3 s). It adds 1.5 s to start and skip, and about 270 KB of PSRAM per room (6 rooms at 4 s still fit in 5.6 MB, just).
-- **6 s** rides out 4.5 s stalls with nothing lost and no storms, but skip becomes about 7 s and six rooms no longer fit.
-- The default stays 2.5 s until one listen at low volume confirms that a 4 s lead plays in sync and on time. The withheld-packet test says the HomePod honours the lead, but nothing has been heard.
+- **4 s, conditionally.** Under a 3 s stall it lost 0-20 packets per room against about 100 at 2.5 s, which covers the stalls seen so far (1-3 s). It adds 1.5 s to start and skip, and about 270 KB of PSRAM per room (6 rooms at 4 s still fit in 5.6 MB, just).
+- **6 s** rides out 4.5 s stalls with nothing lost, but skip becomes about 7 s, six rooms no longer fit, and past its queue it storms too.
+- Two things gate a change of default; until then it stays 2.5 s:
+  - one listen at low volume confirming that a 4 s lead plays in sync and on time. The withheld-packet test says the HomePods honour the lead, but nothing has been heard;
+  - the request storm. A stall longer than the queue at 4 s or more can leave a room flooding the link until the next skip or stop, which a 2.5 s lead never did. With stalls of 1-3 s, 4 s should not lose packets, so the storm should not start.
 - Follow-ups:
   - start at a short lead and fill to the target at 1.25-2x (section 1, risk 3), which removes the start and skip cost;
   - a shared plaintext backlog per group, for the PSRAM;
