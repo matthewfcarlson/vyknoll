@@ -20,6 +20,7 @@
  * AP_TEST_QUICK=1 skips these (they take about 75 s). */
 
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -897,6 +898,148 @@ static void alac_test(void)
     CHECK((bit + 7) / 8 == len, "%zu bits for %zu bytes\n", bit, len);
 }
 
+/* Receives every data packet waiting on r, by sequence number from first. */
+static void collect(rx_t *r, uint16_t first, uint8_t (*pkts)[PACKET_BYTES], size_t *lens, int cap)
+{
+    uint8_t buf[2048];
+    ssize_t n;
+    while ((n = recv(r->data, buf, sizeof(buf), MSG_DONTWAIT)) >= 4) {
+        int idx = (uint16_t)(get_be16(buf + 2) - first);
+        if (idx < cap && (size_t)n <= PACKET_BYTES) {
+            memcpy(pkts[idx], buf, (size_t)n);
+            lens[idx] = (size_t)n;
+        }
+    }
+}
+
+/* The payload of a data packet as the receiver decrypts it (0: bad tag). */
+static size_t open_packet(const ap_sender_t *s, const uint8_t *pkt, size_t len, uint8_t *out)
+{
+    if (len < RTP_HEADER + 24) {
+        return 0;
+    }
+    size_t plen = len - RTP_HEADER - 24;
+    uint8_t nonce[12] = {0};
+    memcpy(nonce + 4, pkt + len - 8, 8);
+    return ap_chachapoly_decrypt(s->shk, nonce, pkt + 4, 8, pkt + RTP_HEADER, plen,
+                                 pkt + RTP_HEADER + plen, out) == 0
+               ? plen
+               : 0;
+}
+
+/* Two ALAC members: each packet is encoded once for the group, both
+ * receivers decrypt the same compressed frame, equal to what a separate
+ * encoder makes of the same audio, and a resend repeats a packet exactly,
+ * whatever its length. */
+static void alac_group_test(void)
+{
+    printf("-- ALAC group\n");
+    s_nblocks = 0;
+    enum { PACKETS = 60 };
+    rx_t rx[2] = {0};
+    ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
+    g[0]->alac = g[1]->alac = true;
+    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    reset_stream(g[0], start, 0);
+    reset_stream(g[1], start, 0);
+    uint16_t first[2] = {g[0]->rtpseq, g[1]->rtpseq};
+
+    /* Two tones and a little noise, louder packet by packet (sizes vary);
+     * every fifth packet is loud noise, which goes out uncompressed. */
+    static int16_t pcm[PACKETS][AP_SENDER_FRAMES_PER_PACKET * 2];
+    uint32_t seed = 1;
+    for (int p = 0; p < PACKETS; p++) {
+        for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            int noise = (int)(seed >> 16) - 32768;
+            double t = (double)(p * AP_SENDER_FRAMES_PER_PACKET + i) / AP_SENDER_SAMPLE_RATE;
+            double a = 300.0 * (p % 10 + 1);
+            if (p % 5 == 4) {
+                pcm[p][2 * i] = (int16_t)noise;
+                seed = seed * 1664525u + 1013904223u;
+                pcm[p][2 * i + 1] = (int16_t)((int)(seed >> 16) - 32768);
+            } else {
+                pcm[p][2 * i] = (int16_t)(a * sin(2 * M_PI * 440 * t) + noise / 512);
+                pcm[p][2 * i + 1] = (int16_t)(a * sin(2 * M_PI * 660 * t) + noise / 1024);
+            }
+        }
+    }
+    static uint8_t pkts[2][PACKETS][PACKET_BYTES];
+    static size_t lens[2][PACKETS];
+    memset(lens, 0, sizeof(lens));
+    uint32_t encodes = s_alac_encodes;
+    s_t0 = ap_now_us();
+    for (int p = 0; p < PACKETS; p++) {
+        if (ap_group_write(g, 2, pcm[p], AP_SENDER_FRAMES_PER_PACKET) != 2) {
+            printf("FAIL: a member was dropped\n");
+            exit(1);
+        }
+        for (int i = 0; i < 2; i++) {
+            collect(&rx[i], first[i], pkts[i], lens[i], PACKETS);
+        }
+    }
+    ap_group_idle(g, 2, 50);
+    for (int i = 0; i < 2; i++) {
+        collect(&rx[i], first[i], pkts[i], lens[i], PACKETS);
+    }
+    CHECK(s_alac_encodes - encodes == PACKETS, "%u encodes for %d packets in 2 rooms\n",
+          (unsigned)(s_alac_encodes - encodes), PACKETS);
+
+    alac_enc_t *ref = alac_enc_create(AP_SENDER_FRAMES_PER_PACKET);
+    unsigned bad = 0, missing = 0, escapes = 0;
+    size_t total = 0;
+    for (int p = 0; p < PACKETS; p++) {
+        const uint8_t *want;
+        size_t want_len = alac_enc_encode(ref, pcm[p], AP_SENDER_FRAMES_PER_PACKET, &want);
+        escapes += alac_enc_last_was_escape(ref);
+        total += want_len;
+        for (int i = 0; i < 2; i++) {
+            uint8_t pt[PAYLOAD_MAX];
+            size_t n = lens[i][p] ? open_packet(g[i], pkts[i][p], lens[i][p], pt) : 0;
+            missing += lens[i][p] == 0;
+            bad += lens[i][p] && (n != want_len || memcmp(pt, want, n) != 0);
+        }
+    }
+    alac_enc_destroy(ref);
+    printf("%d packets: %zu bytes of ALAC (%.0f%% of PCM), %u uncompressed\n", PACKETS, total,
+           100.0 * (double)total / (PACKETS * PCM_BYTES), escapes);
+    CHECK(missing == 0 && bad == 0, "%u packets missing, %u differ from the reference\n", missing,
+          bad);
+    CHECK(escapes == PACKETS / 5, "%u uncompressed packets, expected %d\n", escapes, PACKETS / 5);
+    /* 48 tone packets at well under half size, 12 noise ones at 1412. */
+    CHECK(total < PACKETS * PCM_BYTES * 7 / 10, "only %zu bytes saved\n",
+          PACKETS * PCM_BYTES - total);
+
+    /* Member A's receiver asks again for packets 7..9 (one uncompressed). */
+    uint8_t req[8] = {0x80, 0xD5, 0, 1};
+    put_be16(req + 4, (uint16_t)(first[0] + 7));
+    put_be16(req + 6, 3);
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(g[0]->control_port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(rx[0].ctrl, req, sizeof(req), 0, (struct sockaddr *)&to, sizeof(to));
+    ap_group_idle(g, 2, 50);
+    unsigned resent = 0, same = 0;
+    uint8_t buf[2048];
+    ssize_t n;
+    while ((n = recv(rx[0].ctrl, buf, sizeof(buf), MSG_DONTWAIT)) >= 4) {
+        if (buf[1] != 0xD6) {
+            continue; /* a sync */
+        }
+        int idx = (uint16_t)(get_be16(buf + 2) - first[0]);
+        resent++;
+        same += idx >= 7 && idx <= 9 && (size_t)n == 4 + lens[0][idx] &&
+                memcmp(buf + 4, pkts[0][idx], lens[0][idx]) == 0;
+    }
+    CHECK(resent == 3 && same == 3, "%u resends, %u equal to the packets sent\n", resent, same);
+    CHECK(lens[0][7] != lens[0][9], "resent packets all the same size (%zu)\n", lens[0][7]);
+
+    for (int i = 0; i < 2; i++) {
+        free_member(g[i], &rx[i]);
+    }
+}
+
 /* ap_sender_test --alac-dump in.raw out.bin: verbatim frames of 352 frames
  * of s16le stereo, back to back, for comparing with another encoder. */
 static int alac_dump(const char *in, const char *out)
@@ -921,6 +1064,7 @@ int main(int argc, char **argv)
         return alac_dump(argv[2], argv[3]);
     }
     alac_test();
+    alac_group_test();
     bursts_test();
     catchup_test();
     saturated_test();

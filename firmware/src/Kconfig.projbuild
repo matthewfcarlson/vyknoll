@@ -32,6 +32,17 @@ config VYKNOLL_PREFILL_RECENT
         many of the most recently added Plex albums onto the card, until it
         is 80% full. 0 prefills only tagged albums; -1 turns prefill off.
 
+config VYKNOLL_ALAC
+    bool "Send ALAC (lossless, compressed) to the speakers instead of PCM"
+    default n
+    help
+        Encodes each packet as Apple Lossless before it goes out: about a
+        third fewer bytes on air with music, for an estimated 1 ms of CPU
+        per 8 ms packet (once for all rooms; console "bench <file> alac"
+        measures it) and 7 KB of internal RAM. HomePods take ALAC (it is
+        what OwnTone sends). The console's "alac on|off" changes this until
+        the next reboot, for rooms connected afterwards.
+
 choice VYKNOLL_CACHE_FORMAT
     prompt "Format of tracks stored on the SD card"
     default VYKNOLL_CACHE_HIRES_TO_44K

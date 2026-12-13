@@ -15,7 +15,7 @@ extern "C" {
  *   /pair-pin-start, transient /pair-setup M1-M4 (SRP-3072, PIN 3939)
  *   -> RTSP connection switches to HAP ChaCha20-Poly1305 framing
  *   -> SETUP (session, NTP timing) -> event channel
- *   -> SETUP (realtime stream type 0x60, 44.1 kHz 16-bit stereo PCM)
+ *   -> SETUP (realtime stream type 0x60, 44.1 kHz 16-bit stereo PCM or ALAC)
  *   -> RECORD/FLUSH -> encrypted RTP audio packets of 352 frames.
  *
  * Single threaded: every call services the timing, control and event sockets
@@ -30,9 +30,11 @@ typedef struct ap_sender ap_sender_t;
 typedef struct {
     const char *name;      /* shown on the receiver, e.g. "Vyknoll" */
     const char *device_id; /* "AA:BB:CC:DD:EE:FF" style */
-    /* Experimental: declare the stream as ALAC (ct 2) and send uncompressed
-     * ("escape") ALAC frames. Same airtime as PCM (4 bytes more a packet);
-     * it only probes whether a receiver accepts ALAC from us. 0: PCM. */
+    /* Send ALAC (ct 2, audioFormat 0x40000, as OwnTone does) instead of PCM:
+     * about a third fewer bytes on air with music. Each packet is encoded
+     * once for the whole group (components/alac_enc; about 7 KB of internal
+     * RAM, allocated on first use) and falls back to an uncompressed ALAC
+     * frame when compression would not save bytes. 0: PCM. */
     int alac;
 } ap_sender_config_t;
 

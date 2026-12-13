@@ -24,6 +24,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "receivers.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "player";
 
@@ -412,11 +413,17 @@ const char *device_id()
     return id;
 }
 
+#ifdef CONFIG_VYKNOLL_ALAC
+static volatile bool s_alac = true;
+#else
+static volatile bool s_alac = false;
+#endif
+
 // A new session with one room, or nullptr. A remembered address first (no
 // mDNS wait); if that fails, browse again: the receiver may have moved.
 ap_sender_t *connect_room(const char *room)
 {
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = 0};
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = s_alac};
     ap_sender_t *s = ap_sender_create(&cfg);
     if (!s) {
         return nullptr;
@@ -1058,6 +1065,9 @@ void player_pause() { send({Cmd::Pause, 0, {}, {}, {}}); }
 void player_next() { send({Cmd::Next, 0, {}, {}, {}}); }
 void player_prev() { send({Cmd::Prev, 0, {}, {}, {}}); }
 void player_set_volume(int pct) { send({Cmd::Volume, pct, {}, {}, {}}); }
+
+void player_set_alac(bool on) { s_alac = on; }
+bool player_alac() { return s_alac; }
 
 PlayerStatus player_status()
 {

@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "app.h"
 #include "display.h"
+#include "alac_enc.h"
 #include "audio_file.h"
 #include "esp_timer.h"
 #include "http_stream.h"
@@ -111,6 +112,81 @@ static void cmd_ls(const char *path)
     closedir(d);
 }
 
+// bench <path|url> alac: decodes the file in 352-frame packets, as the player
+// does, and ALAC-encodes each one, timing the two apart (per 8 ms packet).
+// "bench tone alac" encodes 20 s of generated audio instead (no file).
+static void bench_alac(const char *path)
+{
+    const uint32_t frames = 352;
+    alac_enc_t *e = alac_enc_create(frames);
+    if (!e) {
+        printf("no internal RAM for the encoder\n");
+        return;
+    }
+    bool tone = strcmp(path, "tone") == 0;
+    audio_file_t *f = nullptr;
+    if (!tone) {
+        f = is_http_url(path) ? http_audio_open(path) : audio_file_open(path);
+        if (!f) {
+            printf("cannot open %s\n", path);
+            alac_enc_destroy(e);
+            return;
+        }
+        if (is_http_url(path)) {
+            vTaskDelay(pdMS_TO_TICKS(1500)); // let the download get ahead
+        }
+    }
+    static int16_t pcm[352 * 2];
+    int64_t dec_us = 0, enc_us = 0, enc_max = 0;
+    uint64_t bytes = 0;
+    uint32_t packets = 0, escapes = 0, seed = 1;
+    for (;;) {
+        int64_t t0 = esp_timer_get_time();
+        size_t n;
+        if (tone) {
+            if (packets == 20 * 44100 / frames) {
+                break;
+            }
+            // Two tones and some noise: compresses like quiet music.
+            for (uint32_t i = 0; i < frames; i++) {
+                uint32_t k = packets * frames + i;
+                seed = seed * 1664525u + 1013904223u;
+                int noise = (int)(seed >> 22) - 512;
+                uint32_t a = (k * 440) % 44100, b = (k * 660) % 44100; // sawtooth phases
+                pcm[2 * i] = (int16_t)((int)(a * 16384 / 44100) - 8192 + noise);
+                pcm[2 * i + 1] = (int16_t)((int)(b * 16384 / 44100) - 8192 + noise);
+            }
+            n = frames;
+        } else {
+            n = audio_file_read(f, pcm, frames);
+        }
+        int64_t t1 = esp_timer_get_time();
+        if (n < frames) {
+            break;
+        }
+        const uint8_t *out;
+        bytes += alac_enc_encode(e, pcm, frames, &out);
+        int64_t t2 = esp_timer_get_time();
+        escapes += alac_enc_last_was_escape(e);
+        dec_us += t1 - t0;
+        enc_us += t2 - t1;
+        enc_max = std::max(enc_max, t2 - t1);
+        packets++;
+    }
+    if (f) {
+        audio_file_close(f);
+    }
+    if (packets) {
+        printf("%lu packets: decode %lld us/packet, ALAC encode %lld us/packet (max %lld) of 7982; "
+               "%llu%% of PCM, %lu uncompressed; encoder %u bytes internal RAM\n",
+               (unsigned long)packets, (long long)(tone ? 0 : dec_us / packets),
+               (long long)(enc_us / packets), (long long)enc_max,
+               (unsigned long long)(bytes * 100 / ((uint64_t)packets * frames * 4)),
+               (unsigned long)escapes, (unsigned)alac_enc_memory(e));
+    }
+    alac_enc_destroy(e);
+}
+
 static void run(int argc, char **argv)
 {
     const char *c = argv[0];
@@ -123,7 +199,8 @@ static void run(int argc, char **argv)
                "          plex off|on (act as if the server were down, to test offline play)\n"
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
-               "other:    ls [path] | heap | date | bench <path|url> | sdtest [MB] | format yes\n");
+               "other:    ls [path] | heap | date | bench <path|url> [alac] | sdtest [MB] | format yes\n"
+               "          alac [on|off] (ALAC instead of PCM for rooms connected from now on)\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -188,6 +265,13 @@ static void run(int argc, char **argv)
                st.track, (unsigned long)(st.position_ms / 1000),
                (unsigned long)(st.position_ms % 1000 / 100),
                (unsigned long)(st.duration_ms / 1000), st.volume);
+    } else if (strcmp(c, "alac") == 0) {
+        if (argc >= 2) {
+            player_set_alac(strcmp(argv[1], "on") == 0);
+        }
+        printf("ALAC %s (for rooms connected from now on)\n", player_alac() ? "on" : "off");
+    } else if (strcmp(c, "bench") == 0 && argc >= 3 && strcmp(argv[2], "alac") == 0) {
+        bench_alac(argv[1]);
     } else if (strcmp(c, "bench") == 0 && argc >= 2) {
         // Decode as fast as possible to measure decoder speed.
         audio_file_t *f = is_http_url(argv[1]) ? http_audio_open(argv[1]) : audio_file_open(argv[1]);

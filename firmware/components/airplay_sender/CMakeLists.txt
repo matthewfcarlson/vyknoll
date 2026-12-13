@@ -3,4 +3,4 @@ idf_component_register(
          "src/srp_client.c" "src/tlv8.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
-    PRIV_REQUIRES mbedtls esp_hw_support lwip log)
+    PRIV_REQUIRES alac_enc mbedtls esp_hw_support lwip log)

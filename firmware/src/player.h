@@ -51,5 +51,11 @@ void player_next();
 void player_prev();
 void player_set_volume(int pct);
 
+// Whether rooms get ALAC (lossless, about a third fewer bytes on air) instead
+// of PCM. Starts as menuconfig's VYKNOLL_ALAC (off by default); a change
+// applies to rooms connected afterwards.
+void player_set_alac(bool on);
+bool player_alac();
+
 PlayerStatus player_status();
 const char *player_state_name(PlayerState s);

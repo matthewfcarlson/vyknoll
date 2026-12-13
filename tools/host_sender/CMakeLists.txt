@@ -23,11 +23,20 @@ set(DECODE ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/audio_decode)
 set(DECODE_SRCS ${DECODE}/src/audio_file.c ${DECODE}/src/audio_meta.c ${DECODE}/src/dr_impl.c)
 set_source_files_properties(${DECODE}/src/dr_impl.c PROPERTIES COMPILE_OPTIONS "-w")
 
+# ALAC encoder (Apple's, vendored): a static library shared by the targets.
+set(ALAC ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/components/alac_enc)
+set(ALAC_THIRD ${ALAC}/third_party/alac/ag_enc.c ${ALAC}/third_party/alac/dp_enc.c
+    ${ALAC}/third_party/alac/matrix_enc.c ${ALAC}/third_party/alac/ALACBitUtilities.c)
+add_library(alac_enc STATIC ${ALAC}/src/alac_enc.c ${ALAC_THIRD})
+target_include_directories(alac_enc PUBLIC ${ALAC}/include PRIVATE ${ALAC}/third_party/alac)
+target_compile_options(alac_enc PRIVATE -O2)
+set_source_files_properties(${ALAC_THIRD} PROPERTIES COMPILE_OPTIONS "-w")
+
 add_executable(ap_send main.c ${CORE_SRCS} ${DECODE_SRCS})
 target_include_directories(ap_send PRIVATE ${CORE}/include ${CORE}/src
                            ${DECODE}/include ${DECODE}/third_party)
 target_compile_options(ap_send PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ap_send PRIVATE mbedcrypto m)
+target_link_libraries(ap_send PRIVATE alac_enc mbedcrypto m)
 
 # Transmit queue and keep-alive test (fake ENOMEM bursts, loopback only). It
 # includes airplay_sender.c and ap_conn.c itself to reach the internals and
@@ -37,4 +46,10 @@ list(FILTER TEST_SRCS EXCLUDE REGEX "(airplay_sender|ap_conn)\\.c$")
 add_executable(ap_sender_test sender_test.c ${TEST_SRCS})
 target_include_directories(ap_sender_test PRIVATE ${CORE}/include ${CORE}/src)
 target_compile_options(ap_sender_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ap_sender_test PRIVATE mbedcrypto m)
+target_link_libraries(ap_sender_test PRIVATE alac_enc mbedcrypto m)
+
+# ALAC encoder: CAF output for a decode round trip (alac_roundtrip.sh) and
+# decoder-free size checks (alac_test check).
+add_executable(alac_test alac_test.c)
+target_compile_options(alac_test PRIVATE -Wall -Wextra -O2)
+target_link_libraries(alac_test PRIVATE alac_enc)

@@ -93,7 +93,7 @@ static const audio_io_t FWD_IO = {fwd_read, fwd_seek, fwd_tell, fwd_close};
 int main(int argc, char **argv)
 {
     if (getenv("AP_DEBUG")) ap_host_debug = 1;
-    /* --alac anywhere: send ALAC (verbatim frames) instead of PCM. Taken out
+    /* --alac anywhere: send ALAC (compressed) instead of PCM. Taken out
      * before the positional arguments are read. */
     int alac = 0;
     for (int i = 1; i < argc; i++) {
@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     }
     if (argc < 2) {
         fprintf(stderr, "usage: %s [--alac] <ip>[,<ip>...] [seconds] [volume%%] [file]\n"
-                        "  --alac sends ALAC (uncompressed frames) instead of PCM\n"
+                        "  --alac sends ALAC (lossless, about a third smaller) instead of PCM\n"
                         "  several IPs play in sync; AP_JOIN_AFTER=<s> connects the second one\n"
                         "  that many seconds into the stream (tests joining a playing group)\n",
                 argv[0]);

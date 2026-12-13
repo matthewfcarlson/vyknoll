@@ -186,6 +186,16 @@ No open-source sender has been found that does it.
     - The light encoder is about 240 lines and needs a stereo/CPE variant. It is 2-3 days.
   - With FLAC decode at about 0.9 ms per packet, decode plus encode is about 2-3 ms per 8 ms packet on core 1.
 
+### Encoder (2026-12-13)
+
+- **Implemented** in `firmware/components/alac_enc/`. It vendors Apple's encoder core (ag_enc, dp_enc, matrix_enc, bit utilities) and adds a C port of `EncodeStereoFast`/`EncodeStereoEscape`. The port is byte-identical to Apple's fast mode when it is forced to L/R; that was checked on 20000 packets.
+- **One addition: L/R or mid/side per packet**, chosen from the sum of absolute second differences. On the first 20000 packets of a folk track this gives 64.8% of PCM, against 65.8% for Apple's fast mode and 63.4% for Apple's full search, at fast-mode cost. Over 8 tracks (decoded from AAC/MP3) the per-packet choice gives 51-81% of PCM, 65% weighted, against 1-8 points more for L/R only.
+- **Speed**, measured on a loaded Mac in one process, timing the fastest of 7 runs per 50-packet block: the port takes 0.78-0.82x the time of Apple's fast mode (47 against 61 µs per packet), and Apple's full search takes about 1.9x. The doc's earlier estimate for Apple's fast mode on the S3 was about 1.4 ms, which puts the port at roughly **1.1 ms per 8 ms packet**. That is an estimate: the byte-wise bit writer may scale differently on Xtensa. Console `bench <file|tone> alac` measures it on the board.
+- **S3 fix.** Apple's `dyn_jam` wrote native 32-bit words and byte-swapped them only when `TARGET_RT_LITTLE_ENDIAN` was set. Apple's system headers set that macro and ESP-IDF does not, so on the S3 the bitstream would have come out garbled. The function now writes bytes.
+- **Memory.** One allocation of 7232 bytes in internal RAM for 352 frames: three 1408-byte sample buffers, a 2880-byte output buffer (the compressed frame is written before the escape decision) and the state. There is one encoder per process.
+- **Integration.** `paced_send_group` encodes once per packet and encrypts per member. The resend backlog already stored each member's packet with its length.
+- **Not yet done:** a listening test of compressed frames on a HomePod, and a board measurement of encode time (`bench <file> alac`).
+
 ## 4. Recommendation
 
 ### Cheapest change with real benefit: measure the lead, then size it

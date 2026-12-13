@@ -49,6 +49,13 @@ jobs:
           cmp a.raw b.raw
           test "$(stat -c %s a.raw)" -eq $((88200 * 4))
 
+      # ALAC encoder: size checks, then test signals encoded to CAF and
+      # decoded by ffmpeg, bit for bit (ffmpeg was installed above).
+      - name: ALAC encoder round trip
+        run: |
+          build/host_sender/alac_test check
+          tools/host_sender/alac_roundtrip.sh build/host_sender
+
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-matouch-s3-4in

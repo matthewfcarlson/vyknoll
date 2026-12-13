@@ -1,5 +1,7 @@
 #include "airplay_sender.h"
 
+#include "alac_enc.h"
+
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -186,7 +188,7 @@ struct ap_sender {
     int64_t silent_us;        /* serviced time since the last RTSP answer */
     int64_t silent_clear_us;  /* the part of it that was not congested */
     int64_t last_heard_us;    /* last packet of any kind from the receiver */
-    bool alac;                /* send ALAC (verbatim frames), not PCM */
+    bool alac;                /* send ALAC, not PCM */
 
     /* Transmit queue. The send path never waits for the Wi-Fi driver: a
      * packet it refuses (ENOMEM and friends: its queue is full) stays queued
@@ -1296,24 +1298,87 @@ static size_t alac_verbatim(const int16_t *frames, uint8_t *out)
     return (bit + 7) / 8;
 }
 
-static int send_packet(ap_sender_t *s, const int16_t *frames)
+/* The ALAC encoder: one for the process, as only the player thread sends
+ * audio and a group's members all get the same frames. Made on first use
+ * (internal RAM, about 7 KB) and kept. */
+static alac_enc_t *s_alac;
+static int64_t s_alac_retry_us; /* no memory last time: try again then */
+/* Encoder statistics, logged every 10 s while ALAC streams. */
+static uint32_t s_alac_packets, s_alac_escapes, s_alac_max_us;
+static uint64_t s_alac_bytes, s_alac_us;
+static int64_t s_alac_next_log_us;
+static uint32_t s_alac_encodes; /* packets encoded, ever (for the host test) */
+
+/* One packet of ALAC: compressed, or an escape frame if that is not
+ * smaller (or there is no encoder). Points *out at the frame. */
+static size_t alac_payload(const int16_t *frames, uint8_t *buf, const uint8_t **out)
+{
+    int64_t t0 = ap_now_us();
+    /* Internal RAM is lowest while rooms connect (their tasks' stacks), just
+     * when the first packet goes out: if it is short, try again later. */
+    if (!s_alac && t0 >= s_alac_retry_us) {
+        s_alac = alac_enc_create(AP_SENDER_FRAMES_PER_PACKET);
+        if (s_alac) {
+            AP_LOGI(TAG, "ALAC encoder ready (%u bytes)", (unsigned)alac_enc_memory(s_alac));
+        } else {
+            s_alac_retry_us = t0 + 5000000;
+            AP_LOGW(TAG, "no memory for the ALAC encoder: uncompressed ALAC for now");
+        }
+    }
+    size_t len = s_alac ? alac_enc_encode(s_alac, frames, AP_SENDER_FRAMES_PER_PACKET, out) : 0;
+    if (len == 0 || len > ALAC_VERBATIM_BYTES) {
+        len = alac_verbatim(frames, buf);
+        *out = buf;
+    }
+    uint32_t us = (uint32_t)(ap_now_us() - t0);
+    s_alac_encodes++;
+    s_alac_packets++;
+    s_alac_escapes += *out == buf || alac_enc_last_was_escape(s_alac);
+    s_alac_bytes += len;
+    s_alac_us += us;
+    if (us > s_alac_max_us) {
+        s_alac_max_us = us;
+    }
+    if (t0 >= s_alac_next_log_us) {
+        if (s_alac_next_log_us) {
+            AP_LOGI(TAG, "ALAC: %u packets, %u%% of PCM, %u uncompressed, encode %u us avg, %u max",
+                    (unsigned)s_alac_packets,
+                    (unsigned)(s_alac_bytes * 100 / ((uint64_t)s_alac_packets * PCM_BYTES)),
+                    (unsigned)s_alac_escapes, (unsigned)(s_alac_us / s_alac_packets),
+                    (unsigned)s_alac_max_us);
+        }
+        s_alac_packets = s_alac_escapes = s_alac_max_us = 0;
+        s_alac_bytes = s_alac_us = 0;
+        s_alac_next_log_us = t0 + 10000000;
+    }
+    return len;
+}
+
+/* The payload of one packet, PCM (big-endian) or ALAC. Points *out at it
+ * (buf, or the encoder's buffer). */
+static size_t make_payload(bool alac, const int16_t *frames, uint8_t *buf, const uint8_t **out)
+{
+    if (alac) {
+        return alac_payload(frames, buf, out);
+    }
+    for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
+        uint16_t v = (uint16_t)frames[i];
+        buf[2 * i] = (uint8_t)(v >> 8);
+        buf[2 * i + 1] = (uint8_t)v;
+    }
+    *out = buf;
+    return PCM_BYTES;
+}
+
+/* Encrypts a payload for s and queues it. The backlog keeps the packet as
+ * sent, with its length, for resends. */
+static int send_packet(ap_sender_t *s, const uint8_t *payload, size_t plen)
 {
     uint8_t pkt[PACKET_BYTES];
-    uint8_t payload[PAYLOAD_MAX];
-    size_t plen;
 
-    if (s->alac) {
-        plen = alac_verbatim(frames, payload);
-    } else {
-        /* AirPlay PCM is big-endian. */
-        for (int i = 0; i < AP_SENDER_FRAMES_PER_PACKET * 2; i++) {
-            uint16_t v = (uint16_t)frames[i];
-            payload[2 * i] = (uint8_t)(v >> 8);
-            payload[2 * i + 1] = (uint8_t)v;
-        }
-        plen = PCM_BYTES;
+    if (plen > PAYLOAD_MAX) {
+        return -1;
     }
-
     pkt[0] = 0x80;
     pkt[1] = s->first_packet ? 0xE0 : 0x60;
     put_be16(pkt + 2, s->rtpseq);
@@ -1442,11 +1507,25 @@ static size_t paced_send_group(ap_sender_t *const *ss, size_t n, const int16_t *
     if (service_group(ss, n, due) == 0) {
         return 0;
     }
+    /* The payload is made once for the group (ALAC is encoded once) and
+     * encrypted for each member. Members that want PCM go first, then those
+     * that want ALAC (in practice a group is all one or the other). */
+    uint8_t buf[PAYLOAD_MAX];
     size_t first = s_turn++ % n; /* take turns, as in service_group */
-    for (size_t k = 0; k < n; k++) {
-        ap_sender_t *s = ss[(first + k) % n];
-        if (s && s->connected && send_packet(s, frames) != 0) {
-            drop_member(s);
+    for (int alac = 0; alac < 2; alac++) {
+        const uint8_t *payload = NULL;
+        size_t plen = 0;
+        for (size_t k = 0; k < n; k++) {
+            ap_sender_t *s = ss[(first + k) % n];
+            if (!s || !s->connected || s->alac != (alac != 0)) {
+                continue;
+            }
+            if (!payload) {
+                plen = make_payload(alac != 0, frames, buf, &payload);
+            }
+            if (send_packet(s, payload, plen) != 0) {
+                drop_member(s);
+            }
         }
     }
     return live_members(ss, n);
