@@ -987,9 +987,13 @@ int ap_sender_lead_ms(const ap_sender_t *s);
  * sequence number, 00 00. Without it a HomePod may ask for that packet
  * again every 100 ms until the next FLUSH (section 6 of
  * documents/airplay-buffering.md); with it, it asks once. Not queued: if the
- * driver refuses it, the next request gets another. */
+ * driver refuses it, or an RTSP write's quiet holds UDP back, the next
+ * request gets another. */
 static void send_not_kept(ap_sender_t *s, uint16_t seq)
 {
+    if (tx_quiet()) {
+        return;
+    }
     uint8_t p[8] = {0x80, 0xD6, 0x00, 0x01, (uint8_t)(seq >> 8), (uint8_t)seq, 0, 0};
     int err = udp_send(s->control_fd, &s->rtx_addr, p, sizeof(p));
     if (err) {

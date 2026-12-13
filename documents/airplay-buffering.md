@@ -283,14 +283,14 @@ Natural-only runs: 2.5 s had 120 full, queue max 12, 0 dropped (244 refused). 4 
 
 - **Acceptance.** Every session set up at every lead, and no session was lost or restarted. Apart from the storms below, there were no "too old" requests. Keep-alives were answered. With the stalls, txlog showed 5,600-10,600 refused sends per run, at most about 850 a second.
 - **The bursts were mild during this window.** The morning's ~1000 refused/s for 2-3 s did not recur. No natural window dropped a packet at any lead. The deepest natural queue was 187 packets (1.5 s, at 4 s), which a 2.5 s lead's 128-packet cap would have overflowed. The synthetic stalls are the comparison that counts.
-- **Request storm.** When a stall overran the queue at 4 s (4.5 s stall, about 100 packets dropped, 3 of 5 runs) or at 6 s (6.5 s stall, 1 of 2 runs), one or both HomePods asked for lost packets about 100 times a second ("1500-5300 packets back") until the stream was stopped. It was never seen at 2.5 s. Found and fixed the same day; see section 6.
+- **Request storm.** When a stall overran the queue at 4 s (4.5 s stall, about 100 packets dropped, 3 of 5 runs) or at 6 s (6.5 s stall, 1 of 2 runs), one or both HomePods asked for lost packets about 100 times a second ("1500-5300 packets back") until the stream was stopped. It was never seen at 2.5 s. Found and fixed the same day, verified at 4 s; see section 6.
 - **Memory.** The backlog is in PSRAM (allocations over 16 KB). Free PSRAM during two-room play: 4.14 MB at 2.5 s, 3.40-3.57 MB at 4 s, 2.65-2.85 MB at 6 s, against 5.58 MB idle. Internal RAM is unchanged by the lead: about 35 KB free while playing, with a minimum since boot of 4.8-14 KB, the lowest during connects. That minimum is low and predates this change.
 - **Start and skip latency.** From `album` to the first packet took 3.0-4.7 s at any lead: connecting two rooms takes 1.9-4 s, and the track opens in about 1 s. Sound comes one lead later: about 5.5-7 s at 2.5 s, 7-8.5 s at 4 s and 9-11 s at 6 s. Skip opens the next track in about 1 s, then waits one lead: about 3.5, 5 and 7 s. Resume after a pause waits one lead. These figures are derived from the logs, not timed by ear.
 
 ### Recommendation
 
 - **4 s, conditionally.** Under a 3 s stall it lost 0-20 packets per room against about 100 at 2.5 s, which covers the stalls seen so far (1-3 s). It adds 1.5 s to start and skip, and about 270 KB of PSRAM per room (6 rooms at 4 s still fit in 5.6 MB, just).
-- **6 s** rides out 4.5 s stalls with nothing lost, but skip becomes about 7 s, six rooms no longer fit, and past its queue it stormed too (fixed, section 6).
+- **6 s** rides out 4.5 s stalls with nothing lost, but skip becomes about 7 s, six rooms no longer fit, and past its queue it stormed too (section 6: the fix is untested at 6 s in normal conditions).
 - Two things gate a change of default; until then it stays 2.5 s:
   - one listen at low volume confirming that a 4 s lead plays in sync and on time. The withheld-packet test says the HomePods honour the lead, but nothing has been heard;
   - the request storm: fixed (section 6).
@@ -303,11 +303,16 @@ Natural-only runs: 2.5 s had 120 full, queue max 12, 0 dropped (244 refused). 4 
 
 ### What it was
 
-Every request was for a single packet (`+1`). The board logged each request and each packet dropped from the queue. In a FamilyPod storm (lead 4 s, 4.5 s stall, 80 packets dropped), the HomePod asked for the gap, and we resent about 70 of the packets. The storm was 9 sequence numbers, each asked for about 124 times, roughly every 100 ms, for as long as the stream lasted. The HomePod first asked for them at about 528 packets back, around their play time, while they were still in the 565-packet backlog. But the Wi-Fi driver was still draining after the stall (transmit queue 75-150), so their resends waited in our resend queue. They aged out of the backlog there and were never sent (the "failed" count). From then on, each new request found nothing in the backlog, and we sent nothing back.
+Every request was for a single packet (`+1`). A temporary build logged each request and each packet dropped from the queue. Three storms were caught, all on FamilyPod, at lead 4 s after a 4.5 s stall that dropped about 80 packets. In each, the HomePod asked for the gap, we resent most of it, and the storm was the 5-12 holes left over. Each was asked for roughly every 100 ms for as long as the stream lasted (about 130 times in 13 s).
 
-So the trigger was a request we never answered, for a packet the HomePod still treated as wanted. A HomePod gives up on an unanswered packet shortly after it plays (lead + 0.15-0.3 s, `AP_WITHHOLD`, section 5), but not on these. Four other holes went unanswered in the same way, and the HomePod stopped asking for those about 0.6 s later. Why it gives up on some holes and not others is not known.
+What the stuck holes share: the HomePod first asked for each one around its play time, 524-535 packets back. That is lead + 0.2 s by sequence, inside the 565-packet backlog. Then, once it was past the backlog, it got no answer at all, again and again. How they got there differed:
+- In `c1`, the Wi-Fi driver was still draining after the stall (transmit queue 75-150). Those resends waited in our resend queue, aged out of the backlog and were never sent (6 "failed").
+- In `e1`, nothing failed. The resends went out at once, but at or just after the packets' play time.
+- In both, four other holes in the same state were dropped by the HomePod about 0.6 s later.
 
-It went with longer leads because a longer lead means a larger queue (316 packets at 4 s against 128 at 2.5 s). The queue then takes longer to drain after a stall, and the requests that come in during that time sit behind it. At 2.5 s the stall's losses were either asked for and served at once, or already past due and never asked for (zero requests after a 4.5 s stall). The host never stormed in 10 tries (`AP_HOLD` with drops, plus temporary knobs that refused or delayed resends or slowed the drain after the stall). There the requests came in one burst at the end of the stall and were answered, or refused, within milliseconds.
+So a hole the HomePod first asks for at the edge of its play time can stay on its list. It keeps it there whether we resend late or not at all, until it is told explicitly that the packet is gone, and we never told it. An unanswered packet asked for earlier is dropped shortly after it plays (lead + 0.15-0.3 s, `AP_WITHHOLD`, section 5). Why a hole at the edge is treated differently, and why only some of them, is not known.
+
+Why only at longer leads is a guess. A longer lead has a longer queue (316 packets at 4 s against 128 at 2.5 s), so it takes longer to drain after a stall, and more of the gap is first asked for near its play time. At 2.5 s, a stall's losses were either asked for and served at once, or already past due and never asked for (zero requests after a 4.5 s stall). The host never stormed in 10 tries (`AP_HOLD` with drops, plus temporary knobs that refused or delayed resends or slowed the drain after the stall). There the requests came in one burst at the end of the stall and were answered, or refused, within milliseconds.
 
 ### What other senders do
 
@@ -324,16 +329,20 @@ The sender now answers every resend request it cannot serve with iOS's reply, `8
 - **Host, `AP_WITHHOLD=625`, lead 4 s.** Without the reply, OfficePod asked for each withheld packet 41-42 times, until 4.17-4.29 s after it was made. With it (`AP_WITHHOLD_REPLY=1`), OfficePod and FamilyPod asked once.
 - **Board, mid-storm.** With a temporary switch, two storms were started on FamilyPod with the reply off (`e1`), then the reply was turned on. One storm had 5 stuck packets and the other 12. Each got one reply per packet, and the next 10 s window had 0 requests.
 - **Board, reply on, lead 4 s, OfficePod + FamilyPod, ALAC, volume 0.** Six 4.5 s stalls, 12 room-runs:
-  - 100-260 packets dropped per room per stall (one run had natural congestion on top);
-  - 0-53 requests came too late and were answered "not kept";
-  - no storm: the next window had 0-3 requests.
-- **Before, same setup without the reply.** Storms in 3 of 5 runs earlier in the day, and in 3 of 5 4.5 s stalls in this session's A/B runs (`c1`: FamilyPod; `e1`: FamilyPod, both stalls). Each storm ran at about 100 requests a second until a FLUSH.
+  - 100-260 packets dropped per room per stall (`f2` had natural congestion on top);
+  - each stall's too-old requests were 0-53 (271 on FamilyPod in `f2`, of which 30 replies got past the busy driver, the rest being refused and retried on the next request);
+  - no storm: requests had stopped by the following 10 s window, or the one after it in `f2`.
+- **Before, same setup without the reply.** Storms in 3 of 5 runs earlier in the day. In this session's runs with the reply off, 3 of 7 4.5 s stalls stormed, all on FamilyPod (`c1`, and both stalls of `e1`; `b1`, `b2`, `d1` and `d2` did not). Each storm ran at about 100 requests a second until a FLUSH.
+- **Lead 6 s, with the reply.** Two 6.5 s stalls were run under heavy natural congestion: 400-800 packets dropped per room per 10 s even without a stall. OfficePod asked for nothing after the second stall. FamilyPod kept asking at 50-80 requests a second, all too old, while only 10-15% of the replies got past the saturated driver. That link was losing packets all the time, so this does not tell a storm apart from fresh losses. 6 s is untested in normal conditions.
 
-Hypotheses ruled out along the way:
-- Sync packets: they map `head_ts` to the same NTP time whatever the pacing, so the mapping does not move after a hold.
-- Gap shape: renumbering or leaving gaps does not matter. The storm was a handful of holes, not the whole gap.
-- latencyMax: not involved.
-- FLUSH: it does end a storm (skip, stop), but the reply makes a FLUSH unnecessary.
+Hypotheses:
+- **Reply format: tested, and the cause.**
+- **Not tested on the air:**
+  - Sync packets: they map `head_ts` to the same NTP time whatever the pacing, so the mapping should not move after a hold (argued from the code, not run).
+  - Renumbering instead of leaving gaps: the storm was a handful of holes, not the whole gap.
+  - latencyMax: not involved, as far as the logs show.
+  - A sync with the extension bit.
+- **FLUSH:** it ends a storm (skip, stop). The reply makes a FLUSH unnecessary.
 
 ### Default lead
 
