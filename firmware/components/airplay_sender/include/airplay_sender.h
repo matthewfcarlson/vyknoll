@@ -106,6 +106,8 @@ int ap_group_drain(ap_sender_t *const *ss, size_t n);
 /* How many times the stream clock was skipped ahead because the caller fell
  * more than the receiver's buffer behind (each one is an audible gap). */
 unsigned ap_sender_clock_skips(void);
+/* Sends refused by a full Wi-Fi transmit queue, all sessions, since boot. */
+uint32_t ap_sender_refused_total(void);
 int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
 
 #ifdef __cplusplus

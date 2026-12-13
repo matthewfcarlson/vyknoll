@@ -54,6 +54,7 @@ constexpr size_t MAX_ROOMS = 6; // each session keeps ~370 KB of resend history
 struct Member {
     ap_sender_t *s;
     char name[64];
+    bool alac; // the format the session was set up with
 };
 Member s_members[MAX_ROOMS];
 size_t s_member_count;
@@ -71,6 +72,7 @@ struct Pending {
     ap_sender_t *s;
     bool done;      // set by the connector task under s_lock
     bool cancelled; // set by the player: destroy the session when done
+    bool alac;      // the format asked for (s_alac when the connection began)
 };
 std::vector<Pending *> s_pending;
 
@@ -421,9 +423,9 @@ static volatile bool s_alac = false;
 
 // A new session with one room, or nullptr. A remembered address first (no
 // mDNS wait); if that fails, browse again: the receiver may have moved.
-ap_sender_t *connect_room(const char *room)
+ap_sender_t *connect_room(const char *room, bool alac)
 {
-    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = s_alac};
+    ap_sender_config_t cfg = {.name = "Vyknoll", .device_id = device_id(), .alac = alac};
     ap_sender_t *s = ap_sender_create(&cfg);
     if (!s) {
         return nullptr;
@@ -475,7 +477,7 @@ bool recently_failed(const std::string &room)
 void connector_task(void *arg)
 {
     auto *p = static_cast<Pending *>(arg);
-    ap_sender_t *s = connect_room(p->room);
+    ap_sender_t *s = connect_room(p->room, p->alac);
     ESP_LOGD(TAG, "connector stack left: %u bytes", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
     xSemaphoreTake(s_lock, portMAX_DELAY);
     p->s = s;
@@ -547,6 +549,7 @@ void update_members()
         }
         auto *p = new Pending();
         snprintf(p->room, sizeof(p->room), "%s", r.c_str());
+        p->alac = s_alac;
         if (xTaskCreatePinnedToCore(connector_task, "connect", CONNECTOR_STACK, p, 5, nullptr, 0) !=
             pdPASS) {
             ESP_LOGE(TAG, "no memory to connect to %s", p->room);
@@ -591,6 +594,7 @@ void poll_pending(bool joining)
         if (s) {
             s_members[s_member_count].s = s;
             snprintf(s_members[s_member_count].name, sizeof(s_members[0].name), "%s", p->room);
+            s_members[s_member_count].alac = p->alac;
             s_member_count++;
             sync_group();
             if (joining) {
@@ -608,6 +612,18 @@ void poll_pending(bool joining)
 // Starts connecting the rooms (in parallel, background tasks).
 void connect_start(const char *receivers)
 {
+    // A session kept open from the last play may have the other format
+    // (console "alac on|off" since): reconnect it, so the switch applies.
+    for (size_t i = s_member_count; i-- > 0;) {
+        if (s_members[i].alac != s_alac) {
+            remove_member(i);
+        }
+    }
+    for (auto *p : s_pending) {
+        if (p->alac != s_alac) {
+            p->cancelled = true;
+        }
+    }
     s_rooms = split_rooms(receivers);
     s_failed.clear(); // an explicit play tries every room again
     update_members();

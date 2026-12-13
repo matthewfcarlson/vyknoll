@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
+#include "airplay_sender.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "app.h"
@@ -42,7 +44,7 @@ static const char *TAG = "console";
 static void con_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void con_printf(const char *fmt, ...)
 {
-    char buf[256];
+    char buf[1536]; // help is one call
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -187,6 +189,197 @@ static void bench_alac(const char *path)
     alac_enc_destroy(e);
 }
 
+// txlog: once a second, how many sends the Wi-Fi driver refused (queue
+// full), against uptime, to line bursts up with other events.
+static volatile bool s_txlog;
+
+static void txlog_task(void *)
+{
+    uint32_t last = ap_sender_refused_total();
+    int64_t next = esp_timer_get_time() + 1000000;
+    while (s_txlog) {
+        int64_t wait = next - esp_timer_get_time();
+        if (wait > 0) {
+            vTaskDelay(pdMS_TO_TICKS(wait / 1000) + 1);
+        }
+        next += 1000000;
+        uint32_t now = ap_sender_refused_total();
+        wifi_ap_record_t ap = {};
+        esp_wifi_sta_get_ap_info(&ap);
+        printf("txlog %lld.%lld refused %lu rssi %d\n", esp_timer_get_time() / 1000000,
+               esp_timer_get_time() / 100000 % 10, (unsigned long)(now - last), ap.rssi);
+        last = now;
+    }
+    vTaskDelete(nullptr);
+}
+
+// sniff: what the radio hears on our channel, per second, while staying
+// connected (promiscuous mode). Tells an access point that goes quiet
+// (its beacons stop) from a busy channel (other senders' frames) or a deaf
+// radio (nothing heard at all).
+struct SniffTx {
+    uint8_t mac[6];
+    uint8_t dst[6]; // group frames: the last group address it went to
+    uint32_t n;
+    int32_t rssi_sum; // others: signal; group frames: bytes
+    uint8_t rate;     // group frames: PHY rate code (non-HT), sig_mode << 5
+};
+static struct {
+    uint8_t bssid[6], self[6];
+    volatile uint32_t beacons, from_ap, to_or_from_us, others, ctrl, bytes_others;
+    volatile uint32_t group, group_bytes; // broadcast/multicast the AP relays
+    SniffTx top[12], gtop[12];
+    portMUX_TYPE mux;
+} s_sniff = {.mux = portMUX_INITIALIZER_UNLOCKED};
+
+static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type)
+{
+    auto *pkt = static_cast<const wifi_promiscuous_pkt_t *>(buf);
+    const uint8_t *f = pkt->payload;
+    if (type == WIFI_PKT_CTRL) {
+        s_sniff.ctrl++;
+        return;
+    }
+    if (pkt->rx_ctrl.sig_len < 24) {
+        return;
+    }
+    const uint8_t *a1 = f + 4, *a2 = f + 10, *a3 = f + 16;
+    if (type == WIFI_PKT_MGMT && (f[0] >> 4) == 8 && memcmp(a3, s_sniff.bssid, 6) == 0) {
+        s_sniff.beacons++;
+    }
+    if (memcmp(a2, s_sniff.bssid, 6) == 0) {
+        s_sniff.from_ap++;
+        if (type == WIFI_PKT_DATA && (a1[0] & 1)) {
+            // Group-addressed data from the AP: a3 is the LAN sender.
+            s_sniff.group++;
+            s_sniff.group_bytes += pkt->rx_ctrl.sig_len;
+            portENTER_CRITICAL(&s_sniff.mux);
+            SniffTx *slot = nullptr;
+            for (auto &t : s_sniff.gtop) {
+                if (t.n && memcmp(t.mac, a3, 6) == 0) {
+                    slot = &t;
+                    break;
+                }
+                if (!slot && !t.n) {
+                    slot = &t;
+                }
+            }
+            if (slot) {
+                if (!slot->n) {
+                    memcpy(slot->mac, a3, 6);
+                }
+                memcpy(slot->dst, a1, 6);
+                slot->n++;
+                slot->rssi_sum += pkt->rx_ctrl.sig_len;
+                slot->rate = (uint8_t)(pkt->rx_ctrl.rate | (pkt->rx_ctrl.sig_mode << 5));
+            }
+            portEXIT_CRITICAL(&s_sniff.mux);
+        }
+    } else if (memcmp(a2, s_sniff.self, 6) == 0 || memcmp(a1, s_sniff.self, 6) == 0) {
+        s_sniff.to_or_from_us++;
+    } else {
+        s_sniff.others++;
+        s_sniff.bytes_others += pkt->rx_ctrl.sig_len;
+        portENTER_CRITICAL(&s_sniff.mux);
+        SniffTx *slot = nullptr;
+        for (auto &t : s_sniff.top) {
+            if (t.n && memcmp(t.mac, a2, 6) == 0) {
+                slot = &t;
+                break;
+            }
+            if (!slot && !t.n) {
+                slot = &t;
+            }
+        }
+        if (slot) {
+            if (!slot->n) {
+                memcpy(slot->mac, a2, 6);
+            }
+            slot->n++;
+            slot->rssi_sum += pkt->rx_ctrl.rssi;
+        }
+        portEXIT_CRITICAL(&s_sniff.mux);
+    }
+}
+
+static void cmd_sniff(int secs)
+{
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        printf("not connected\n");
+        return;
+    }
+    memcpy(s_sniff.bssid, ap.bssid, 6);
+    esp_wifi_get_mac(WIFI_IF_STA, s_sniff.self);
+    wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
+                                                     WIFI_PROMIS_FILTER_MASK_DATA |
+                                                     WIFI_PROMIS_FILTER_MASK_CTRL};
+    esp_wifi_set_promiscuous_filter(&filt);
+    wifi_promiscuous_filter_t cfilt = {.filter_mask = WIFI_PROMIS_CTRL_FILTER_MASK_ALL};
+    esp_wifi_set_promiscuous_ctrl_filter(&cfilt);
+    esp_wifi_set_promiscuous_rx_cb(sniff_cb);
+    esp_wifi_set_promiscuous(true);
+    uint32_t refused0 = ap_sender_refused_total();
+    int64_t next = esp_timer_get_time() + 1000000;
+    for (int i = 0; i < secs; i++) {
+        int64_t wait = next - esp_timer_get_time();
+        if (wait > 0) {
+            vTaskDelay(pdMS_TO_TICKS(wait / 1000) + 1);
+        }
+        next += 1000000;
+        SniffTx top[12], gtop[12];
+        portENTER_CRITICAL(&s_sniff.mux);
+        uint32_t g = s_sniff.group, gb = s_sniff.group_bytes;
+        s_sniff.group = s_sniff.group_bytes = 0;
+        memcpy(gtop, s_sniff.gtop, sizeof(gtop));
+        memset(s_sniff.gtop, 0, sizeof(s_sniff.gtop));
+        uint32_t b = s_sniff.beacons, fa = s_sniff.from_ap, us = s_sniff.to_or_from_us,
+                 ot = s_sniff.others, ct = s_sniff.ctrl, ob = s_sniff.bytes_others;
+        s_sniff.beacons = s_sniff.from_ap = s_sniff.to_or_from_us = 0;
+        s_sniff.others = s_sniff.ctrl = s_sniff.bytes_others = 0;
+        memcpy(top, s_sniff.top, sizeof(top));
+        memset(s_sniff.top, 0, sizeof(s_sniff.top));
+        portEXIT_CRITICAL(&s_sniff.mux);
+        const SniffTx *best = nullptr;
+        for (const auto &t : top) {
+            if (t.n && (!best || t.n > best->n)) {
+                best = &t;
+            }
+        }
+        const SniffTx *gbest = nullptr;
+        for (const auto &t : gtop) {
+            if (t.n && (!gbest || t.n > gbest->n)) {
+                gbest = &t;
+            }
+        }
+        char gwho[80] = "-";
+        if (gbest) {
+            snprintf(gwho, sizeof(gwho),
+                     "%02x:%02x:%02x:%02x:%02x:%02x->%02x:%02x:%02x:%02x:%02x:%02x %lu (%lu B) rate %02x",
+                     gbest->mac[0], gbest->mac[1], gbest->mac[2], gbest->mac[3], gbest->mac[4],
+                     gbest->mac[5], gbest->dst[0], gbest->dst[1], gbest->dst[2], gbest->dst[3],
+                     gbest->dst[4], gbest->dst[5], (unsigned long)gbest->n,
+                     (unsigned long)gbest->rssi_sum, gbest->rate);
+        }
+        uint32_t refused = ap_sender_refused_total();
+        int64_t now = esp_timer_get_time();
+        char who[48] = "-";
+        if (best) {
+            snprintf(who, sizeof(who), "%02x:%02x:%02x:%02x:%02x:%02x %lu %ld dBm", best->mac[0],
+                     best->mac[1], best->mac[2], best->mac[3], best->mac[4], best->mac[5],
+                     (unsigned long)best->n, (long)(best->rssi_sum / (int32_t)best->n));
+        }
+        printf("sniff %lld.%lld beacons %lu ap %lu (group %lu, %lu B) us %lu others %lu (%lu KB) "
+               "ctrl %lu refused %lu top %s group top %s\n",
+               now / 1000000, now / 100000 % 10, (unsigned long)b, (unsigned long)fa,
+               (unsigned long)g, (unsigned long)gb, (unsigned long)us, (unsigned long)ot,
+               (unsigned long)(ob / 1024), (unsigned long)ct, (unsigned long)(refused - refused0),
+               who, gwho);
+        refused0 = refused;
+    }
+    esp_wifi_set_promiscuous(false);
+}
+
 static void run(int argc, char **argv)
 {
     const char *c = argv[0];
@@ -200,7 +393,8 @@ static void run(int argc, char **argv)
                "tags:     tags | learn <path> (assigns the last tag) | forget <uid> | tap <uid>\n"
                "display:  lcd (frames/s) | touchlog [on|off] | lcdtest (colour bars) | lcdcmd <hex> | lcdinit\n"
                "other:    ls [path] | heap | date | bench <path|url> [alac] | sdtest [MB] | format yes\n"
-               "          alac [on|off] (ALAC instead of PCM for rooms connected from now on)\n");
+               "          alac [on|off] (ALAC instead of PCM, from the next play)\n"
+               "wifi:     wifi [scan] | txlog [on|off] (refused sends per second) | sniff [s] (what the radio hears) | wifi bw 20|40 | udptest <ip> <port> [s] [pkt/s]\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -269,7 +463,17 @@ static void run(int argc, char **argv)
         if (argc >= 2) {
             player_set_alac(strcmp(argv[1], "on") == 0);
         }
-        printf("ALAC %s (for rooms connected from now on)\n", player_alac() ? "on" : "off");
+        printf("ALAC %s (from the next play)\n", player_alac() ? "on" : "off");
+    } else if (strcmp(c, "sniff") == 0) {
+        cmd_sniff(argc > 1 ? atoi(argv[1]) : 30);
+    } else if (strcmp(c, "txlog") == 0) {
+        bool on = argc < 2 || strcmp(argv[1], "off") != 0;
+        if (on && !s_txlog) {
+            s_txlog = true;
+            xTaskCreate(txlog_task, "txlog", 6144, nullptr, 2, nullptr);
+        }
+        s_txlog = on;
+        printf("txlog %s\n", on ? "on" : "off");
     } else if (strcmp(c, "bench") == 0 && argc >= 3 && strcmp(argv[2], "alac") == 0) {
         bench_alac(argv[1]);
     } else if (strcmp(c, "bench") == 0 && argc >= 2) {
@@ -344,9 +548,18 @@ static void run(int argc, char **argv)
         to.sin_port = htons(atoi(argv[2]));
         inet_pton(AF_INET, argv[1], &to.sin_addr);
         static uint8_t pkt[1424];
-        uint32_t sent = 0, fail = 0;
+        uint32_t sent = 0, fail = 0, sec_sent = 0, sec_fail = 0;
         int64_t start = esp_timer_get_time(), end = start + (int64_t)secs * 1000000;
+        int64_t next_line = start + 1000000;
         for (int64_t now = start; now < end; now = esp_timer_get_time()) {
+            if (now >= next_line) {
+                // Per second, against uptime, to find periodic stalls.
+                printf("udp %lld.%lld sent %lu refused %lu\n", now / 1000000, now / 100000 % 10,
+                       (unsigned long)(sent - sec_sent), (unsigned long)(fail - sec_fail));
+                sec_sent = sent;
+                sec_fail = fail;
+                next_line += 1000000;
+            }
             if (rate > 0 && (int64_t)sent * 1000000 / rate > now - start) {
                 vTaskDelay(1);
                 continue;
@@ -368,8 +581,24 @@ static void run(int argc, char **argv)
             printf("ssid %s, channel %d, rssi %d dBm, bssid %02x:%02x:%02x:%02x:%02x:%02x\n",
                    (const char *)ap.ssid, ap.primary, ap.rssi, ap.bssid[0], ap.bssid[1],
                    ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+            wifi_bandwidth_t bw = WIFI_BW_HT20;
+            esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+            printf("secondary channel %s, our bandwidth %s\n",
+                   ap.second == WIFI_SECOND_CHAN_ABOVE   ? "above"
+                   : ap.second == WIFI_SECOND_CHAN_BELOW ? "below"
+                                                         : "none",
+                   bw == WIFI_BW_HT40 ? "HT40" : "HT20");
+            esp_netif_ip_info_t ip = {};
+            esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"), &ip);
+            printf("ip " IPSTR " gateway " IPSTR "\n", IP2STR(&ip.ip), IP2STR(&ip.gw));
         } else {
             printf("not connected\n");
+        }
+        if (argc > 2 && strcmp(argv[1], "bw") == 0) {
+            // wifi bw 20|40: the channel width we offer; reconnects.
+            esp_wifi_set_bandwidth(WIFI_IF_STA, atoi(argv[2]) == 40 ? WIFI_BW_HT40 : WIFI_BW_HT20);
+            esp_wifi_disconnect(); // the event handler connects again
+            printf("reconnecting with HT%d\n", atoi(argv[2]) == 40 ? 40 : 20);
         }
         if (argc > 1 && strcmp(argv[1], "scan") == 0) {
             wifi_scan_config_t sc = {};

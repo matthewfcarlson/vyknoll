@@ -110,6 +110,7 @@ static const char *TAG = "ap_sender";
 /* Millisecond stamps that wrap every 49.7 days: each is only compared
  * within its short window, so a stale one never reads as current. */
 static volatile uint32_t s_refused_ms;    /* last send the driver refused (0: none) */
+static volatile uint32_t s_refused_total; /* sends the driver refused, ever */
 static volatile uint32_t s_quiet_until_ms; /* audio held back until then */
 
 static uint32_t now_ms(void) { return (uint32_t)(ap_now_us() / 1000); }
@@ -118,7 +119,10 @@ static void note_refused(void)
 {
     uint32_t t = now_ms();
     s_refused_ms = t ? t : 1; /* 0 means never */
+    s_refused_total++;
 }
+
+uint32_t ap_sender_refused_total(void) { return s_refused_total; }
 
 static bool congested(void)
 {

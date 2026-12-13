@@ -97,6 +97,10 @@ static void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         auto *event = static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED);
+    } else if (base == WIFI_EVENT) {
+        // Anything else (beacon timeout, scan done, roaming): with a time
+        // stamp, to line up with stalls in the audio stream.
+        ESP_LOGI(TAG, "Wi-Fi event %ld", (long)id);
     }
 }
 
