@@ -34,10 +34,10 @@ config VYKNOLL_PREFILL_RECENT
 
 config VYKNOLL_ALAC
     bool "Send ALAC (lossless, compressed) to the speakers instead of PCM"
-    default n
+    default y
     help
         Encodes each packet as Apple Lossless before it goes out: about a
-        third fewer bytes on air with music, for an estimated 1 ms of CPU
+        third fewer bytes on air with music, for an measured 1.1-1.2 ms of CPU
         per 8 ms packet (once for all rooms; console "bench <file> alac"
         measures it) and 7 KB of internal RAM. HomePods take ALAC (it is
         what OwnTone sends). This is the default until the console's
