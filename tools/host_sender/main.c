@@ -96,6 +96,8 @@ extern int ap_probe_withhold_every;
 extern int ap_probe_max_back;
 extern int ap_probe_withhold_reply;
 void ap_probe_report_all(void);
+extern int ap_probe_sync_wrap, ap_probe_sync_late_ms, ap_probe_timing_late_ms;
+extern double ap_probe_late_from_s;
 
 int main(int argc, char **argv)
 {
@@ -179,6 +181,14 @@ int main(int argc, char **argv)
     if (getenv("AP_LATENCY")) sscanf(getenv("AP_LATENCY"), "%d,%d", &cfg.latency_min, &cfg.latency_max);
     if (getenv("AP_WITHHOLD_REPLY")) ap_probe_withhold_reply = atoi(getenv("AP_WITHHOLD_REPLY"));
     if (getenv("AP_MAX_BACK")) ap_probe_max_back = atoi(getenv("AP_MAX_BACK"));
+    /* AP_SYNC_WRAP=1: the old sync NTP (32-bit start_ts); AP_SYNC_LATE and
+     * AP_TIMING_LATE=<ms>[,<from_s>]: syncs / timing replies as if they had
+     * waited ms in the driver queue, from from_s seconds in. */
+    if (getenv("AP_SYNC_WRAP")) ap_probe_sync_wrap = atoi(getenv("AP_SYNC_WRAP"));
+    if (getenv("AP_SYNC_LATE"))
+        sscanf(getenv("AP_SYNC_LATE"), "%d,%lf", &ap_probe_sync_late_ms, &ap_probe_late_from_s);
+    if (getenv("AP_TIMING_LATE"))
+        sscanf(getenv("AP_TIMING_LATE"), "%d,%lf", &ap_probe_timing_late_ms, &ap_probe_late_from_s);
     if (getenv("AP_WITHHOLD")) ap_probe_withhold_every = atoi(getenv("AP_WITHHOLD"));
     double hold_at = -1, hold_dur = 0;
     if (getenv("AP_HOLD")) sscanf(getenv("AP_HOLD"), "%lf,%lf", &hold_at, &hold_dur);

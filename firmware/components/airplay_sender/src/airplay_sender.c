@@ -856,6 +856,22 @@ static int setup_stream(ap_sender_t *s)
 
 /* ---------------------------------------------------------------- service */
 
+#ifdef AP_SENDER_PROBE
+/* Clock probes (ap_send AP_SYNC_WRAP, AP_SYNC_LATE, AP_TIMING_LATE): from
+ * `from_s` seconds into the stream, sync packets carry the position of
+ * late_ms ago (as if they had waited that long in the driver's queue), and
+ * timing replies a transmit time late_ms early (likewise). AP_SYNC_WRAP=1
+ * brings back the 32-bit start_ts (sync NTP 70 years off), for comparison. */
+int ap_probe_sync_wrap;
+int ap_probe_sync_late_ms, ap_probe_timing_late_ms;
+double ap_probe_late_from_s;
+
+static bool probe_late_active(const ap_sender_t *s)
+{
+    return s->frames_sent >= (uint64_t)(ap_probe_late_from_s * AP_SENDER_SAMPLE_RATE);
+}
+#endif
+
 static void handle_timing(ap_sender_t *s)
 {
     uint8_t req[128];
@@ -876,6 +892,11 @@ static void handle_timing(ap_sender_t *s)
     memcpy(resp + 8, req + 24, 8);
     put_be32(resp + 16, (uint32_t)(now >> 32));
     put_be32(resp + 20, (uint32_t)now);
+#ifdef AP_SENDER_PROBE
+    if (ap_probe_timing_late_ms && probe_late_active(s)) {
+        now -= ((uint64_t)ap_probe_timing_late_ms << 32) / 1000;
+    }
+#endif
     put_be32(resp + 24, (uint32_t)(now >> 32));
     put_be32(resp + 28, (uint32_t)now);
     /* Not queued: a late reply would carry a stale time. The receiver asks
@@ -980,6 +1001,7 @@ void ap_probe_report_all(void)
 }
 
 int ap_sender_lead_ms(const ap_sender_t *s);
+
 #endif
 
 /* The answer to a resend request for a packet we no longer have, as iOS
@@ -1195,8 +1217,19 @@ static void service_aux(ap_sender_t *s, int timeout_ms)
 static int send_sync(ap_sender_t *s)
 {
     uint8_t pkt[20];
-    uint64_t ntp = ts2ntp(s->head_ts, AP_SENDER_SAMPLE_RATE);
-    uint32_t now = rtptime(s);
+    uint64_t head = s->head_ts;
+#ifdef AP_SENDER_PROBE
+    if (ap_probe_sync_late_ms && probe_late_active(s)) {
+        head -= (uint64_t)ap_probe_sync_late_ms * AP_SENDER_SAMPLE_RATE / 1000;
+    }
+#endif
+    uint64_t ntp = ts2ntp(head, AP_SENDER_SAMPLE_RATE);
+#ifdef AP_SENDER_PROBE
+    if (ap_probe_sync_wrap) {
+        ntp = ts2ntp((uint32_t)s->start_ts + (head - s->start_ts), AP_SENDER_SAMPLE_RATE);
+    }
+#endif
+    uint32_t now = (uint32_t)(head - s->start_ts + s->lead);
     pkt[0] = s->first_sync ? 0x90 : 0x80;
     pkt[1] = 0xD4;
     put_be16(pkt + 2, 0x0007);
@@ -1848,7 +1881,7 @@ fail:
  * stream plays at NTP time start_ts on every receiver given the same one.
  * The next packet sent carries sample `at` (0 for a fresh stream; a group's
  * current position for a receiver joining it), which the FLUSH announces. */
-static int reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t lead)
+static int reset_stream(ap_sender_t *s, uint64_t start_ts, uint64_t at, uint32_t lead)
 {
     if (set_lead(s, lead) != 0) {
         return -1;
@@ -1857,7 +1890,7 @@ static int reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t
     ap_random(&seq, sizeof(seq));
     s->rtpseq = seq;
     s->start_ts = start_ts;
-    s->head_ts = s->start_ts + (uint32_t)at;
+    s->head_ts = s->start_ts + at;
     s->first_packet = true;
     s->first_sync = true;
     s->frames_sent = at;
@@ -1873,7 +1906,7 @@ static int reset_stream(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t
 
 /* lead: the group's (the first member's); members must agree on it, as
  * it sets when each sample plays. */
-static int flush_to(ap_sender_t *s, uint32_t start_ts, uint64_t at, uint32_t lead)
+static int flush_to(ap_sender_t *s, uint64_t start_ts, uint64_t at, uint32_t lead)
 {
     if (!s->connected) {
         return -1;
@@ -1900,7 +1933,7 @@ int ap_sender_flush(ap_sender_t *s)
 
 int ap_group_flush(ap_sender_t *const *ss, size_t n)
 {
-    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    uint64_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     ap_sender_t *l = leader(ss, n);
     for (size_t i = 0; i < n; i++) {
         if (ss[i] && ss[i]->connected && flush_to(ss[i], start, 0, l->lead_cfg) != 0) {

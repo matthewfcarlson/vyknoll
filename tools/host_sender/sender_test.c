@@ -330,7 +330,7 @@ static void bursts_test(void)
     s_nblocks = 0;
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
-    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    uint64_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
     reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     uint16_t first_a = g[0]->rtpseq;
@@ -471,7 +471,7 @@ static void catchup_test(void)
     s_nblocks = 0;
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
-    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    uint64_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
     reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
@@ -739,7 +739,7 @@ static void keepalive_setup(ap_sender_t **g, rx_t *rx, rtsp_rx_t *rr, size_t n)
     s_ntcp = 0;
     s_nshared = 0;
     s_shared_rate = 0;
-    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    uint64_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     for (size_t i = 0; i < n; i++) {
         g[i] = member(&rx[i]);
         reset_stream(g[i], start, 0, DEFAULT_LEAD_FRAMES);
@@ -899,6 +899,42 @@ static void wrap_test(void)
     s_refused_ms = saved_refused;
 }
 
+/* The sync packet's NTP time is on the clock our timing replies give: the
+ * receiver maps RTP time to its own clock through them. (Until 2026-12-14 a
+ * 32-bit start_ts wrapped it to a time 70 years before that clock.) */
+static void sync_clock_test(void)
+{
+    printf("-- sync packet clock\n");
+    s_nblocks = 0;
+    rx_t rx[2] = {0};
+    ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
+    reset_stream(g[0], ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE), 0, DEFAULT_LEAD_FRAMES);
+    static const int16_t silence[AP_SENDER_FRAMES_PER_PACKET * 2];
+    s_t0 = ap_now_us();
+    for (int i = 0; i < 50; i++) {
+        ap_group_write(g, 1, silence, AP_SENDER_FRAMES_PER_PACKET);
+    }
+    g[1]->rtsp.fd = -1; /* joins without RTSP: position it as flush_to would */
+    reset_stream(g[1], g[0]->start_ts, g[0]->head_ts - g[0]->start_ts, g[0]->lead);
+    for (int k = 0; k < 2; k++) {
+        uint8_t pkt[64];
+        ssize_t n;
+        while ((n = recv(rx[k].ctrl, pkt, sizeof(pkt), MSG_DONTWAIT)) > 0) {
+        }
+        send_sync(g[k]);
+        n = recv(rx[k].ctrl, pkt, sizeof(pkt), 0);
+        uint64_t ntp = ((uint64_t)get_be16(pkt + 8) << 48) | ((uint64_t)get_be16(pkt + 10) << 32) |
+                       ((uint64_t)get_be16(pkt + 12) << 16) | get_be16(pkt + 14);
+        int64_t diff_ms = ((int64_t)(ntp >> 32) - (int64_t)(ntp_now() >> 32)) * 1000;
+        printf("member %d: sync NTP %lld ms from our clock\n", k, (long long)diff_ms);
+        CHECK(n == 20 && pkt[1] == 0xD4, "member %d: no sync packet\n", k);
+        CHECK(diff_ms >= -2000 && diff_ms <= 2000,
+              "member %d: sync NTP %lld ms away from the timing clock\n", k, (long long)diff_ms);
+    }
+    free_member(g[0], &rx[0]);
+    free_member(g[1], &rx[1]);
+}
+
 /* A resend asked for that is no longer in the backlog gets the 8-byte "not
  * kept" answer (80 d6 00 01, seq, 00 00), once per request; one still kept
  * is sent. Without the answer a HomePod can ask for the packet every 100 ms
@@ -1041,7 +1077,7 @@ static void alac_group_test(void)
     rx_t rx[2] = {0};
     ap_sender_t *g[2] = {member(&rx[0]), member(&rx[1])};
     g[0]->alac = g[1]->alac = true;
-    uint32_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
+    uint64_t start = ntp2ts(ntp_now(), AP_SENDER_SAMPLE_RATE);
     reset_stream(g[0], start, 0, DEFAULT_LEAD_FRAMES);
     reset_stream(g[1], start, 0, DEFAULT_LEAD_FRAMES);
     uint16_t first[2] = {g[0]->rtpseq, g[1]->rtpseq};
@@ -1173,6 +1209,7 @@ int main(int argc, char **argv)
     lead_test();
     wrap_test();
     not_kept_test();
+    sync_clock_test();
     if (!getenv("AP_TEST_QUICK")) {
         priority_test();
         tcp_refused_test();
