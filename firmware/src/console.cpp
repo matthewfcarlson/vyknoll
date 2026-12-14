@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "esp_wifi.h"
+#include "esp_private/wifi.h"
 #include "esp_netif.h"
 #include "airplay_sender.h"
 #include "freertos/FreeRTOS.h"
@@ -187,6 +188,38 @@ static void bench_alac(const char *path)
                (unsigned long)escapes, (unsigned)alac_enc_memory(e));
     }
     alac_enc_destroy(e);
+}
+
+// txdone: the Wi-Fi driver's tx-done callback (a private ESP-IDF API) tells
+// the sender when each frame left, so its stats line can show how long
+// timing replies sat in the driver and how many audio packets were in it.
+// The first frames are kept so "txdone" can show what the driver passes.
+static uint8_t s_txd_dump[3][48];
+static uint16_t s_txd_dump_len[3];
+static volatile uint32_t s_txd_frames, s_txd_udp, s_txd_failed;
+
+static void txdone_cb(uint8_t ifidx, uint8_t *data, uint16_t *data_len, bool ok)
+{
+    uint32_t k = s_txd_frames++;
+    uint16_t len = data_len ? *data_len : 0;
+    if (k < 3 && data) {
+        memcpy(s_txd_dump[k], data, len < 48 ? len : 48);
+        s_txd_dump_len[k] = len;
+    }
+    if (!ok) {
+        s_txd_failed++;
+    }
+    // The driver hands over the 802.11 frame before encryption: QoS data
+    // header (26 bytes), room for the CCMP header (8), LLC/SNAP (8), then
+    // the IP packet. (data_len does not match the IP length, so it is not
+    // used.)
+    static const uint8_t snap[8] = {0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00};
+    uint16_t port = 0;
+    if (data && memcmp(data + 34, snap, 8) == 0 && data[42] == 0x45 && data[42 + 9] == 17) {
+        port = (uint16_t)((data[62] << 8) | data[63]);
+        s_txd_udp++;
+    }
+    ap_sender_tx_done(port);
 }
 
 // txlog: once a second, how many sends the Wi-Fi driver refused (queue
@@ -397,7 +430,7 @@ static void run(int argc, char **argv)
                "          alac [on|off] (ALAC instead of PCM, from the next play; saved)\n"
                "          lead [ms] (how far ahead audio is sent, from the next play)\n"
                "          stall <ms> (test: refuse AirPlay sends as a Wi-Fi stall does)\n"
-               "wifi:     wifi [scan] | txlog [on|off] (refused sends per second) | sniff [s] (what the radio hears) | wifi bw 20|40 | udptest <ip> <port> [s] [pkt/s]\n");
+               "wifi:     wifi [scan] | txlog [on|off] (refused sends per second) | sniff [s] (what the radio hears) | wifi bw 20|40 | udptest <ip> <port> [s] [pkt/s] | txdone [off] (time in the Wi-Fi driver, in the stats) | txcap <n>\n");
     } else if (strcmp(c, "scan") == 0) {
         static Receiver found[24];
         size_t n = receivers_scan(found, 24, 3000);
@@ -478,6 +511,26 @@ static void run(int argc, char **argv)
         printf("lead %d ms (from the next play; until reboot)\n", player_lead_ms());
     } else if (strcmp(c, "sniff") == 0) {
         cmd_sniff(argc > 1 ? atoi(argv[1]) : 30);
+    } else if (strcmp(c, "txcap") == 0 && argc >= 2) {
+        ap_sender_set_tx_cap((unsigned)atoi(argv[1]));
+        printf("at most %d audio packets in the Wi-Fi driver (0: no cap; needs txdone)\n", atoi(argv[1]));
+    } else if (strcmp(c, "txdone") == 0) {
+        static bool on;
+        bool want = argc < 2 || strcmp(argv[1], "off") != 0;
+        if (want != on) {
+            esp_err_t err = esp_wifi_set_tx_done_cb(want ? txdone_cb : nullptr);
+            on = want && err == ESP_OK;
+            printf("tx-done callback %s: %s\n", want ? "on" : "off", esp_err_to_name(err));
+        }
+        printf("%lu frames, %lu UDP, %lu failed\n", (unsigned long)s_txd_frames,
+               (unsigned long)s_txd_udp, (unsigned long)s_txd_failed);
+        for (int k = 0; k < 3 && k < (int)s_txd_frames; k++) {
+            printf("frame %d, %u bytes:", k, s_txd_dump_len[k]);
+            for (int i = 0; i < 48 && i < s_txd_dump_len[k]; i++) {
+                printf(" %02x", s_txd_dump[k][i]);
+            }
+            printf("\n");
+        }
     } else if (strcmp(c, "txlog") == 0) {
         bool on = argc < 2 || strcmp(argv[1], "off") != 0;
         if (on && !s_txlog) {

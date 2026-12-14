@@ -177,6 +177,7 @@ struct ap_sender {
     int data_fd;
     uint16_t timing_port;
     uint16_t control_port;
+    uint16_t data_port;
     uint16_t remote_data_port;
     uint16_t remote_control_port;
 
@@ -221,6 +222,7 @@ struct ap_sender {
     uint32_t st_sent;       /* audio packets made */
     uint32_t st_late;       /* sent after waiting in the transmit queue */
     uint32_t st_txq_full;   /* sends refused because the Wi-Fi queue was full */
+    uint32_t st_capped;     /* sends held back by the cap on audio in the driver */
     uint32_t st_txq_drop;   /* dropped from a full transmit queue */
     uint32_t st_txq_max;    /* deepest the transmit queue got */
     uint32_t st_send_fail;  /* other send errors (packet dropped) */
@@ -229,6 +231,10 @@ struct ap_sender {
     uint32_t st_rtx_not_kept;          /* "not kept" answers sent */
     uint32_t st_sync_fail, st_timing_fail;
     uint32_t st_timing_req;               /* timing requests received */
+    /* Timing requests: the longest a request can have waited in our socket
+     * before it was read (an upper bound), total and while congested. */
+    int64_t st_twait_max_us, st_twait_cong_max_us;
+    uint32_t st_treq_cong;                /* of the requests, while congested */
     uint32_t st_fb_sent, st_fb_answered;  /* keep-alives */
     int64_t st_max_silent_us;             /* longest wait for an RTSP answer */
     int64_t st_max_stall_us; /* longest time the sockets went unserviced */
@@ -856,6 +862,169 @@ static int setup_stream(ap_sender_t *s)
 
 /* ---------------------------------------------------------------- service */
 
+/* When the service loop last returned from select(), and the time before
+ * that: a request found waiting by a select() that returned at once may
+ * have arrived any time since the previous return. */
+static int64_t s_sel_enter_us, s_sel_ret_us, s_sel_prev_ret_us;
+
+static void select_returned(int64_t enter_us)
+{
+    s_sel_enter_us = enter_us;
+    s_sel_prev_ret_us = s_sel_ret_us;
+    s_sel_ret_us = ap_now_us();
+}
+
+/* Longest the datagram just read can have waited in its socket. */
+static int64_t read_wait_bound_us(void)
+{
+    int64_t now = ap_now_us();
+    bool at_once = s_sel_ret_us - s_sel_enter_us < 500;
+    int64_t since = at_once && s_sel_prev_ret_us ? s_sel_prev_ret_us : s_sel_ret_us;
+    return since ? now - since : 0;
+}
+
+/* Time in the Wi-Fi driver (ap_sender_tx_done): a timing reply or sync is
+ * stamped when it is handed to lwIP; the next frame the driver finishes
+ * from that port ends it. Audio from the data ports is counted in and out.
+ * Written from the driver's task; only statistics depend on it. */
+#define TXD_SLOTS 16
+typedef struct {
+    volatile uint16_t port;
+    volatile int64_t sent_us;  /* waiting for its tx-done (0: none) */
+    volatile int64_t max_us, sum_us, cong_max_us;
+    volatile uint32_t n, lost;
+} txd_slot_t;
+static txd_slot_t s_txd[TXD_SLOTS];
+static volatile uint16_t s_txd_data_ports[8];
+static volatile uint32_t s_audio_in, s_audio_out, s_txd_calls;
+static volatile uint32_t s_audio_flight_max;
+static volatile bool s_txd_on;
+
+static txd_slot_t *txd_slot(uint16_t port, bool make)
+{
+    for (int i = 0; i < TXD_SLOTS; i++) {
+        if (s_txd[i].port == port) {
+            return &s_txd[i];
+        }
+    }
+    for (int i = 0; make && i < TXD_SLOTS; i++) {
+        if (!s_txd[i].port) {
+            s_txd[i].port = port;
+            return &s_txd[i];
+        }
+    }
+    return NULL;
+}
+
+static bool s_txd_cong_at_send[TXD_SLOTS];
+
+static void txd_sent(uint16_t port)
+{
+    txd_slot_t *t = s_txd_on ? txd_slot(port, true) : NULL;
+    if (t) {
+        if (t->sent_us) {
+            t->lost++; /* the previous one never reported */
+        }
+        s_txd_cong_at_send[t - s_txd] = congested();
+        t->sent_us = ap_now_us();
+    }
+}
+
+/* Audio in the driver is capped (ap_sender_set_tx_cap) so that what else
+ * we send (timing replies, syncs, RTSP) is not queued behind up to 32
+ * audio frames: on a slow link each one can take tens of ms. */
+static volatile uint32_t s_audio_cap;
+static volatile int64_t s_audio_out_us; /* last audio tx-done */
+static volatile uint32_t s_audio_resyncs;
+
+void ap_sender_set_tx_cap(unsigned frames) { s_audio_cap = frames; }
+
+static bool audio_capped(void)
+{
+    uint32_t cap = s_audio_cap;
+    if (!cap || !s_txd_on) {
+        return false;
+    }
+    uint32_t in = s_audio_in, out = s_audio_out;
+    if (in - out < cap) {
+        return false;
+    }
+    /* A tx-done that never came would hold audio back for good: after
+     * 200 ms with none, count everything as gone. */
+    if (ap_now_us() - s_audio_out_us > 200000) {
+        s_audio_out = in;
+        s_audio_out_us = ap_now_us();
+        s_audio_resyncs++;
+        return false;
+    }
+    return true;
+}
+
+static void txd_audio_sent(void)
+{
+    if (s_txd_on) {
+        uint32_t f = ++s_audio_in - s_audio_out;
+        if (f > s_audio_flight_max && f < 1000) {
+            s_audio_flight_max = f;
+        }
+    }
+}
+
+void ap_sender_tx_done(uint16_t src_port)
+{
+    s_txd_on = true;
+    s_txd_calls++;
+    if (!src_port) {
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (s_txd_data_ports[i] == src_port) {
+            s_audio_out++;
+            s_audio_out_us = ap_now_us();
+            return;
+        }
+    }
+    txd_slot_t *t = txd_slot(src_port, false);
+    if (t && t->sent_us) {
+        int64_t d = ap_now_us() - t->sent_us;
+        t->sent_us = 0;
+        t->n++;
+        t->sum_us += d;
+        if (d > t->max_us) {
+            t->max_us = d;
+        }
+        if (s_txd_cong_at_send[t - s_txd] && d > t->cong_max_us) {
+            t->cong_max_us = d;
+        }
+    }
+}
+
+static void txd_watch_data_port(uint16_t port, bool on)
+{
+    for (int i = 0; i < 8; i++) {
+        if (on ? !s_txd_data_ports[i] : s_txd_data_ports[i] == port) {
+            s_txd_data_ports[i] = on ? port : 0;
+            return;
+        }
+    }
+}
+
+/* "timing reply in driver avg/max (max while congested), n" for the stats
+ * line, and resets the window. */
+static void txd_report(uint16_t port, char *out, size_t cap)
+{
+    txd_slot_t *t = txd_slot(port, false);
+    if (!t || !t->n) {
+        snprintf(out, cap, "-");
+        return;
+    }
+    snprintf(out, cap, "%u/%u ms (congested %u), %u, %u unmatched",
+             (unsigned)(t->sum_us / t->n / 1000), (unsigned)(t->max_us / 1000),
+             (unsigned)(t->cong_max_us / 1000), (unsigned)t->n, (unsigned)t->lost);
+    t->n = t->lost = 0;
+    t->sum_us = t->max_us = t->cong_max_us = 0;
+}
+
 #ifdef AP_SENDER_PROBE
 /* Clock probes (ap_send AP_SYNC_WRAP, AP_SYNC_LATE, AP_TIMING_LATE): from
  * `from_s` seconds into the stream, sync packets carry the position of
@@ -881,9 +1050,19 @@ static void handle_timing(ap_sender_t *s)
     if (n < 32) {
         return;
     }
+    uint64_t now = ntp_now(); /* first: a late stamp is an offset error */
+    int64_t wait = read_wait_bound_us();
     heard(s);
     s->st_timing_req++;
-    uint64_t now = ntp_now();
+    if (wait > s->st_twait_max_us) {
+        s->st_twait_max_us = wait;
+    }
+    if (congested()) {
+        s->st_treq_cong++;
+        if (wait > s->st_twait_cong_max_us) {
+            s->st_twait_cong_max_us = wait;
+        }
+    }
     uint8_t resp[32] = {0};
     resp[0] = req[0];
     resp[1] = 0x53 | 0x80;
@@ -905,6 +1084,8 @@ static void handle_timing(ap_sender_t *s)
     if (err != 0) {
         tx_queue_full(err); /* counts as congestion */
         s->st_timing_fail++;
+    } else {
+        txd_sent(s->timing_port);
     }
 }
 
@@ -1075,6 +1256,10 @@ static unsigned flush_tx(ap_sender_t *s)
     inet_pton(AF_INET, s->remote_ip, &addr.sin_addr);
     unsigned sent = 0;
     while (s->txq_len) {
+        if (audio_capped()) {
+            s->st_capped++;
+            break; /* enough audio in the driver: the rest waits here */
+        }
         backlog_entry_t *e = backlog_get(s, (uint16_t)(s->rtpseq - s->txq_len));
         int err = e ? udp_send(s->data_fd, &addr, e->data, e->len) : EINVAL;
         if (tx_queue_full(err)) {
@@ -1087,6 +1272,7 @@ static unsigned flush_tx(ap_sender_t *s)
             s->st_last_errno = err;
         } else {
             sent++;
+            txd_audio_sent();
         }
     }
     return sent;
@@ -1199,7 +1385,10 @@ static void service_aux(ap_sender_t *s, int timeout_ms)
         return;
     }
     struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (select(maxfd + 1, &rfds, NULL, NULL, &tv) <= 0) {
+    int64_t enter = ap_now_us();
+    int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+    select_returned(enter);
+    if (rc <= 0) {
         return;
     }
     if (s->timing_fd >= 0 && FD_ISSET(s->timing_fd, &rfds)) {
@@ -1274,6 +1463,24 @@ static void periodic(ap_sender_t *s, int64_t now)
                     (unsigned)(s->st_max_silent_us / 1000),
                     (unsigned)((uint64_t)s->lead * 1000 / AP_SENDER_SAMPLE_RATE),
                     (unsigned)s->txq_cap);
+            /* Timing: how long requests can have waited for us (upper
+             * bound) and replies sat in the Wi-Fi driver (when the app
+             * reports tx-done); the receiver's clock offset is off by about
+             * half their difference. */
+            char txd[80];
+            txd_report(s->timing_port, txd, sizeof(txd));
+            uint32_t flight = s_audio_flight_max;
+            s_audio_flight_max = s_audio_in - s_audio_out;
+            AP_LOGI(TAG, "%s: timing: %u requests (%u congested), waited up to %u ms (congested %u); "
+                         "replies in driver avg/max %s; audio in driver max %u, cap %u, "
+                         "held by it %u, resyncs %u",
+                    s->remote_ip, (unsigned)s->st_timing_req, (unsigned)s->st_treq_cong,
+                    (unsigned)(s->st_twait_max_us / 1000), (unsigned)(s->st_twait_cong_max_us / 1000),
+                    txd, s_txd_on ? (unsigned)flight : 0, (unsigned)s_audio_cap,
+                    (unsigned)s->st_capped, (unsigned)s_audio_resyncs);
+            s->st_capped = 0;
+            s->st_twait_max_us = s->st_twait_cong_max_us = 0;
+            s->st_treq_cong = 0;
             s->st_timing_req = s->st_fb_sent = s->st_fb_answered = 0;
             s->st_max_silent_us = s->silent_us;
             s->st_sent = s->st_late = s->st_txq_full = s->st_txq_drop = 0;
@@ -1429,7 +1636,9 @@ static size_t service_group(ap_sender_t *const *ss, size_t n, int64_t deadline_u
             return 0;
         }
         struct timeval tv = {(time_t)(wait / 1000000), (int)(wait % 1000000)};
+        int64_t enter = ap_now_us();
         int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        select_returned(enter);
         if (rc < 0 && errno != EINTR) {
             return 0;
         }
@@ -1842,8 +2051,7 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
 
     s->timing_fd = udp_bind(&s->timing_port);
     s->control_fd = udp_bind(&s->control_port);
-    uint16_t unused;
-    s->data_fd = udp_bind(&unused);
+    s->data_fd = udp_bind(&s->data_port);
     if (s->timing_fd < 0 || s->control_fd < 0 || s->data_fd < 0) {
         AP_LOGE(TAG, "UDP sockets failed");
         goto fail;
@@ -1862,6 +2070,7 @@ int ap_sender_connect(ap_sender_t *s, const char *ip, uint16_t port)
         goto fail;
     }
     s->connected = true;
+    txd_watch_data_port(s->data_port, true);
     if (ap_sender_flush(s) != 0) {
         goto fail;
     }
@@ -2145,6 +2354,10 @@ void ap_sender_disconnect(ap_sender_t *s)
     if (s->timing_fd >= 0) close(s->timing_fd);
     if (s->control_fd >= 0) close(s->control_fd);
     if (s->data_fd >= 0) close(s->data_fd);
+    if (s->data_port) {
+        txd_watch_data_port(s->data_port, false);
+        s->data_port = 0;
+    }
     s->timing_fd = s->control_fd = s->data_fd = -1;
     s->remote_control_port = 0;
     s->txq_len = 0;

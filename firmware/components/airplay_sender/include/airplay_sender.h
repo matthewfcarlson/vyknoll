@@ -128,6 +128,15 @@ uint32_t ap_sender_refused_total(void);
  * queue were full, for ms from now (console "stall", ap_send AP_HOLD). */
 void ap_sender_stall(int ms);
 int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
+/* Measurement: the app calls this from the Wi-Fi driver's tx-done callback
+ * with the UDP source port of each frame it finished sending (0 if not
+ * UDP). The stats line then gives how long timing replies and syncs sat in
+ * the driver, and how many audio packets were in it. Any task. */
+void ap_sender_tx_done(uint16_t src_port);
+/* At most this many audio packets (all sessions) in the Wi-Fi driver at
+ * once, the rest waiting in each member's queue; 0: no cap. Takes effect
+ * only while ap_sender_tx_done is being called. */
+void ap_sender_set_tx_cap(unsigned frames);
 
 #ifdef __cplusplus
 }
