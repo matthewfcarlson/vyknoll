@@ -520,6 +520,9 @@ static void run(int argc, char **argv)
         if (want != on) {
             esp_err_t err = esp_wifi_set_tx_done_cb(want ? txdone_cb : nullptr);
             on = want && err == ESP_OK;
+            if (!want) {
+                ap_sender_tx_done_stop();
+            }
             printf("tx-done callback %s: %s\n", want ? "on" : "off", esp_err_to_name(err));
         }
         printf("%lu frames, %lu UDP, %lu failed\n", (unsigned long)s_txd_frames,

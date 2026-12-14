@@ -178,6 +178,11 @@ struct ap_sender {
     uint16_t timing_port;
     uint16_t control_port;
     uint16_t data_port;
+#ifdef AP_SENDER_PROBE
+    uint8_t held_reply[32];        /* AP_TIMING_HOLD: a reply sent later */
+    struct sockaddr_in held_to;
+    int64_t held_due_us;           /* 0: none held */
+#endif
     uint16_t remote_data_port;
     uint16_t remote_control_port;
 
@@ -970,6 +975,11 @@ static void txd_audio_sent(void)
     }
 }
 
+void ap_sender_tx_done_stop(void)
+{
+    s_txd_on = false; /* the cap needs tx-done reports: off with them */
+}
+
 void ap_sender_tx_done(uint16_t src_port)
 {
     s_txd_on = true;
@@ -1033,6 +1043,9 @@ static void txd_report(uint16_t port, char *out, size_t cap)
  * brings back the 32-bit start_ts (sync NTP 70 years off), for comparison. */
 int ap_probe_sync_wrap;
 int ap_probe_sync_late_ms, ap_probe_timing_late_ms;
+/* AP_TIMING_HOLD=<ms>[,<from_s>]: timing replies keep their true stamps but
+ * are sent ms later (a reply stuck in the driver). One held at a time. */
+int ap_probe_timing_hold_ms;
 double ap_probe_late_from_s;
 
 static bool probe_late_active(const ap_sender_t *s)
@@ -1078,6 +1091,14 @@ static void handle_timing(ap_sender_t *s)
 #endif
     put_be32(resp + 24, (uint32_t)(now >> 32));
     put_be32(resp + 28, (uint32_t)now);
+#ifdef AP_SENDER_PROBE
+    if (ap_probe_timing_hold_ms && probe_late_active(s)) {
+        memcpy(s->held_reply, resp, sizeof(resp));
+        s->held_to = from;
+        s->held_due_us = ap_now_us() + (int64_t)ap_probe_timing_hold_ms * 1000;
+        return;
+    }
+#endif
     /* Not queued: a late reply would carry a stale time. The receiver asks
      * again. */
     int err = udp_send(s->timing_fd, &from, resp, sizeof(resp));
@@ -1494,6 +1515,12 @@ static void periodic(ap_sender_t *s, int64_t now)
         }
         s->next_stats_us = now + 10000000;
     }
+#ifdef AP_SENDER_PROBE
+    if (s->held_due_us && now >= s->held_due_us) {
+        s->held_due_us = 0;
+        udp_send(s->timing_fd, &s->held_to, s->held_reply, sizeof(s->held_reply));
+    }
+#endif
     if (s->remote_control_port && now >= s->next_sync_us && !tx_quiet()) {
         /* A sync refused by a full queue is tried again shortly (with the
          * time it is then sent at). */
@@ -2357,6 +2384,11 @@ void ap_sender_disconnect(ap_sender_t *s)
     if (s->data_port) {
         txd_watch_data_port(s->data_port, false);
         s->data_port = 0;
+    }
+    txd_slot_t *t = s->timing_port ? txd_slot(s->timing_port, false) : NULL;
+    if (t) {
+        t->sent_us = 0;
+        t->port = 0;
     }
     s->timing_fd = s->control_fd = s->data_fd = -1;
     s->remote_control_port = 0;

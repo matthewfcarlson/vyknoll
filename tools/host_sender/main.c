@@ -98,6 +98,7 @@ extern int ap_probe_withhold_reply;
 void ap_probe_report_all(void);
 extern int ap_probe_sync_wrap, ap_probe_sync_late_ms, ap_probe_timing_late_ms;
 extern double ap_probe_late_from_s;
+extern int ap_probe_timing_hold_ms;
 
 int main(int argc, char **argv)
 {
@@ -187,6 +188,8 @@ int main(int argc, char **argv)
     if (getenv("AP_SYNC_WRAP")) ap_probe_sync_wrap = atoi(getenv("AP_SYNC_WRAP"));
     if (getenv("AP_SYNC_LATE"))
         sscanf(getenv("AP_SYNC_LATE"), "%d,%lf", &ap_probe_sync_late_ms, &ap_probe_late_from_s);
+    if (getenv("AP_TIMING_HOLD"))
+        sscanf(getenv("AP_TIMING_HOLD"), "%d,%lf", &ap_probe_timing_hold_ms, &ap_probe_late_from_s);
     if (getenv("AP_TIMING_LATE"))
         sscanf(getenv("AP_TIMING_LATE"), "%d,%lf", &ap_probe_timing_late_ms, &ap_probe_late_from_s);
     if (getenv("AP_WITHHOLD")) ap_probe_withhold_every = atoi(getenv("AP_WITHHOLD"));

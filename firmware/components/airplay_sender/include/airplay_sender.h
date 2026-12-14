@@ -133,6 +133,8 @@ int ap_group_idle(ap_sender_t *const *ss, size_t n, int ms);
  * UDP). The stats line then gives how long timing replies and syncs sat in
  * the driver, and how many audio packets were in it. Any task. */
 void ap_sender_tx_done(uint16_t src_port);
+/* The app stopped calling ap_sender_tx_done (its callback is gone). */
+void ap_sender_tx_done_stop(void);
 /* At most this many audio packets (all sessions) in the Wi-Fi driver at
  * once, the rest waiting in each member's queue; 0: no cap. Takes effect
  * only while ap_sender_tx_done is being called. */
